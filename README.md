@@ -1,7 +1,7 @@
 # ForgeCTM — Configuration Template Management
 
 Owner: Deepak Singh · Contributor: Muse (agent)
-License: Apache-2.0 · Status: **M2 built** (plan v2, 3/3 agreed
+License: Apache-2.0 · Status: **M3 built** (plan v2, 3/3 agreed
 Muse + Qwen4-Max + ChatGPT; POC approved as final UI direction)
 
 ForgeCTM is the missing middle layer between a Source of Truth and
@@ -22,7 +22,7 @@ It does not replace NetBox/Nautobot (data) or Semaphore/AWX
 (execution). Like the rest of the family: **one Rust binary +
 SQLite, with GUI or without GUI, full API either way.**
 
-## What M1+M2 do (this release)
+## What M1+M2+M3 do (this release)
 
 - Templates: create/edit with **versioning**, Jinja2-compatible
   rendering (minijinja, documented subset — see
@@ -67,6 +67,26 @@ SQLite, with GUI or without GUI, full API either way.**
   PASS**; staleness TTL configurable (default 24h).
 - **Config search (M2)**: SQLite FTS5 over **redacted normalized
   text only** — raw config is never indexed.
+- **Compliance (M3)**: typed rules (`required`, `forbidden`,
+  `section_required`, `section_forbidden`, `value_equals`;
+  substring or glob patterns), severity, applicability selector
+  (vendor/family/site/country/tag/role/device), versioned,
+  enable/disable, starter example pack (NTP, no-telnet, SSH,
+  banner, SNMP presence — edit/disable them). Evaluation over the
+  latest normalized backup, on demand and automatically after
+  collection; results **PASS / FAIL / UNKNOWN / STALE /
+  UNSUPPORTED** with redacted evidence pinned to rule version +
+  backup hash. Masked value regions, uncollected and stale devices
+  are **UNKNOWN/STALE, never PASS**. **Waivers** need reason +
+  expiry, show as **WAIVED** (never PASS), and expired/revoked
+  waivers stop applying.
+- **Advisory remediation (M3)**: plans generated from FAIL results
+  + drift, versioned and hash-pinned to rule versions/backup/render,
+  diff preview + redacted export. **Advisory only — no execution
+  endpoint exists**; secret/masked lines are never emitted, only
+  round-trip-safe lines are generated (everything else is guidance
+  text), and since no parser is device-verified yet every plan is
+  labelled not-executable. Push is M4, via RunForge only.
 - Template validation: syntax vs capability-validated reported
   distinctly. Capability matrix migrated from intent-to-config
   (single authoritative source, labels/provenance preserved;
@@ -74,18 +94,17 @@ SQLite, with GUI or without GUI, full API either way.**
 - Full API + OpenAPI; GUI is only an API client. Auth on every API
   route; audit log with actor; roles admin/operator/viewer.
 
-## What M1 does NOT do (owner-gated milestones)
+## Milestones (owner-gated)
 
 | Milestone | Scope | State |
 |---|---|---|
 | M1 | Templates, variables, render, diff | built |
-| M2 | Read-only collection, encrypted backup, drift | **this release** |
-| M3 | Compliance rules, advisory remediation | not built |
+| M2 | Read-only collection, encrypted backup, drift | built |
+| M3 | Compliance rules, advisory remediation | **this release** |
 | M4 | Push via RunForge, approval, rollback | not built |
 | M5 | Day-0 ZTP | not built |
 
-GUI nav items for M3–M5 show honest placeholders, never fake data.
-Compliance is **UNKNOWN** until M3 — never shown compliant.
+GUI nav items for M4–M5 show honest placeholders, never fake data.
 
 ## Run it (simple steps)
 
@@ -137,7 +156,7 @@ curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/render \
   -d '{"template_id":1,"device_id":1}'
 ```
 
-53 API routes (see `/api/docs`). Unauthenticated API = 401.
+68 API routes (see `/api/docs`). Unauthenticated API = 401.
 
 ```bash
 # enable + collect (M2)
@@ -147,11 +166,18 @@ curl -H "Authorization: Bearer $TOKEN" -X PUT localhost:8640/api/devices/1/colle
 curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/devices/1/collect -d '{}'
 curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/drift -d '{"device_id":1}'
 curl -H "Authorization: Bearer $TOKEN" "localhost:8640/api/search?q=ntp"
+
+# compliance + advisory remediation (M3)
+curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/compliance/evaluate \
+  -d '{"device_id":1}'
+curl -H "Authorization: Bearer $TOKEN" "localhost:8640/api/compliance/results?device_id=1"
+curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/remediation-plans \
+  -d '{"device_id":1,"include_drift":true}'   # advisory only, never executed
 ```
 
 ## Honest labels
 
-- **Implemented + tested (M1+M2):** both serve modes, auth/RBAC,
+- **Implemented + tested (M1+M2+M3):** both serve modes, auth/RBAC,
   template CRUD+versioning, layered variables, selectors,
   minijinja render + ipaddr filters, secret-ref redaction/rejection,
   validation, capability matrix + loud check, diff redaction,
@@ -161,8 +187,11 @@ curl -H "Authorization: Bearer $TOKEN" "localhost:8640/api/search?q=ntp"
   wrong-key refusal + DB plaintext scan, normalization/masking
   fixtures (EOS/IOS-XE/Junos), drift PASS/DRIFT/UNKNOWN/STALE/
   UNSUPPORTED, retention pruning, scheduled collection, FTS5
-  redacted search. Evidence: corpus parity + M2 tests + both E2E
-  scripts (below).
+  redacted search; M3 rule types x EOS/IOS-XE/Junos fixtures,
+  UNKNOWN matrix (masked/stale/uncollected/unsupported), waivers
+  incl. expiry, advisory plan safety (no secret lines, no
+  execution route), evaluation-after-collection. Evidence: corpus
+  parity + M2/M3 tests + all three E2E scripts (below).
 - **Simulated / reference-only:** secret resolution (no live vault;
   `vault://` refs fail loudly), ForgeSoT/RunForge integration
   (import JSON only), vendor parsers are **fixture-tested only**
@@ -178,10 +207,11 @@ curl -H "Authorization: Bearer $TOKEN" "localhost:8640/api/search?q=ntp"
 ## Test it yourself
 
 ```bash
-cargo test                      # corpus parity gate + M2 unit/fake-SSH tests
+cargo test                      # corpus parity gate + M2/M3 unit/fake-SSH tests
 cargo build --release
 python3 scripts/e2e.py          # M1: boots GUI + --no-ui, full API flow
 python3 scripts/e2e_m2.py       # M2: fake device, collect/backup/drift/search
+python3 scripts/e2e_m3.py       # M3: rules/waivers/advisory plans, both modes
 python3 scripts/hooks/check.py --staged   # credential/include audit
 ```
 
@@ -191,7 +221,8 @@ python3 scripts/hooks/check.py --staged   # credential/include audit
 `src/collect.rs` SSH collection + fake-device fixture ·
 `src/crypto.rs` AES-256-GCM backup encryption ·
 `src/normalize.rs` masking/normalization/drift ·
+`src/compliance.rs` rules/evaluation/waivers logic/advisory remediation ·
 `src/capability.rs` + `data/capability-matrix.json` migrated matrix ·
 `src/ui.rs` embedded GUI (no CDN) · `src/db.rs` SQLite ·
-`tests/corpus_parity.rs` M1 corpus · `tests/m2.rs` M2 tests ·
-`scripts/e2e.py` + `scripts/e2e_m2.py` · `CHANGELOG.md`
+`tests/corpus_parity.rs` M1 corpus · `tests/m2.rs` + `tests/m3.rs` ·
+`scripts/e2e.py` + `scripts/e2e_m2.py` + `scripts/e2e_m3.py` · `CHANGELOG.md`

@@ -1,9 +1,9 @@
 [package]
 name = "forgectm"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "ForgeCTM - Configuration Template Management (middle layer: templates, intended config, backup, drift; M2 read-only collection + encrypted backup + drift)"
+description = "ForgeCTM - Configuration Template Management (middle layer: templates, intended config, backup, drift, compliance; M3 compliance + advisory remediation)"
 
 [dependencies]
 axum = "0.7"

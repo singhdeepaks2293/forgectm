@@ -13,8 +13,8 @@ POC approved as final UI direction. Milestones are owner-gated.
   No new SoT, no second runner, no direct SSH push ever.
 - M1 = templates + layered variables + render preview + diff (built).
   M2 = read-only collection + encrypted backup + drift (built).
-  M3 compliance/remediation, M4 push via RunForge, M5 ZTP — do not
-  start a milestone early.
+  M3 = compliance rules + advisory remediation (built).
+  M4 push via RunForge, M5 ZTP — do not start a milestone early.
 
 ## Hard rules
 1. **API-first, with/without GUI.** Every GUI capability exists in
@@ -49,13 +49,18 @@ POC approved as final UI direction. Milestones are owner-gated.
    derivatives only, operator+ for content. Retention never prunes
    pinned/latest.
 9. **Tests before done.** `cargo test` (corpus parity gate +
-   `tests/m2.rs`) + `python3 scripts/e2e.py` +
-   `python3 scripts/e2e_m2.py` both modes before calling anything
-   complete. Honest verified/simulated labels in README. Real-device
+   `tests/m2.rs` + `tests/m3.rs`) + `python3 scripts/e2e.py` +
+   `python3 scripts/e2e_m2.py` + `python3 scripts/e2e_m3.py` both
+   modes before calling anything complete. Honest verified/simulated labels in README. Real-device
    claims need lab packet capture first.
 10. **Embedded files in Docker COPY set.** `include_str!` files
    (data/capability-matrix.json) must be in every Dockerfile COPY.
-11. **Hooks.** `python3 scripts/hooks/check.py --staged` before
+11. **Compliance/remediation (M3).** UNKNOWN/STALE/UNSUPPORTED/WAIVED
+    are never PASS. Masked value regions cannot be judged (presence-
+    only is the explicit exception). Waivers always expire.
+    Remediation is advisory-only: no execution endpoint, secret/
+    masked lines never emitted, only round-trip-safe lines generated.
+12. **Hooks.** `python3 scripts/hooks/check.py --staged` before
    committing (`git config core.hooksPath scripts/hooks`). Never
    bypass it to land a secret — remove the secret.
 

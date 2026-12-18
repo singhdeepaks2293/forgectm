@@ -77,12 +77,12 @@ with tempfile.TemporaryDirectory() as td:
     p = boot(18651, False, f"{td}/gui")
     try:
         code, html = req(18651, "GET", "/")
-        check("GUI 200 M2", code == 200 and "ForgeCTM" in html and "Drift" in html)
+        check("GUI 200", code == 200 and "ForgeCTM" in html and "Drift" in html)
         code, _ = req(18651, "GET", "/api/backups")
         check("unauthenticated 401", code == 401)
         tok = login(18651)
         code, h = req(18651, "GET", "/api/health", token=tok)
-        check("health M2 + backup key", h["milestone"] == "M2" and h["backup_key_configured"] is True)
+        check("health milestone + backup key", h["milestone"] in ("M2","M3") and h["backup_key_configured"] is True)
         code, spec = req(18651, "GET", "/api/openapi.json", token=tok)
         check("openapi M2 paths", len(spec["paths"]) >= 38, str(len(spec["paths"])))
 

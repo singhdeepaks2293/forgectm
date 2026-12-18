@@ -256,7 +256,9 @@ pub fn normalize(text: &str, vendor: &str, os_family: &str) -> Normalized {
             }
             _ => {
                 if !trimmed.starts_with(' ') {
-                    section = t.to_string();
+                    // Section names are evidence: redact like lines, a
+                    // top-level secret line must never leak via section.
+                    section = render::redact_config_line(t);
                 }
             }
         }

@@ -1,4 +1,5 @@
-//! ForgeCTM M1 — templates + render preview + diff. No device contact.
+//! ForgeCTM M3 — templates/render, read-only collection, encrypted backup,
+//! drift, compliance + advisory remediation (no push, no ZTP).
 //! Modes: serve (GUI+API) / serve --no-ui (API only) / admin create-user / version.
 //! Auth on every API route; loopback bind by default; API-first.
 
@@ -12,6 +13,7 @@ use axum::{
 };
 use forgectm::capability;
 use forgectm::collect;
+use forgectm::compliance;
 use forgectm::crypto;
 use forgectm::db::{self, Db};
 use forgectm::normalize;
@@ -136,6 +138,7 @@ fn token_hash(t: &str) -> String {
 
 fn bootstrap(state: &AppState) {
     let conn = state.db.0.lock().unwrap();
+    seed_starter_rules(&conn);
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
         .unwrap_or(0);
@@ -1389,6 +1392,28 @@ fn device_detail(conn: &rusqlite::Connection, id: i64) -> Option<Value> {
     });
     d["latest_backup"] = latest_backup(conn, id).unwrap_or(Value::Null);
     d["latest_drift"] = latest_drift(conn, id).unwrap_or(Value::Null);
+    let comp_rows = db::rows_to_json(
+        conn,
+        "SELECT r.*, ru.name AS rule_name, ru.severity, d.name AS device_name
+         FROM compliance_results r LEFT JOIN compliance_rules ru ON ru.id=r.rule_id
+         JOIN devices d ON d.id=r.device_id
+         WHERE r.device_id=?1 AND r.id IN
+           (SELECT MAX(id) FROM compliance_results GROUP BY rule_id, device_id)
+         ORDER BY ru.severity, ru.name",
+        &[&id],
+    );
+    let comp: Vec<Value> = comp_rows
+        .into_iter()
+        .map(|r| decorate_result(conn, r))
+        .collect();
+    let mut comp_counts = serde_json::Map::new();
+    for r in &comp {
+        let k = r["effective_state"].as_str().unwrap_or("UNKNOWN");
+        let n = comp_counts.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+        comp_counts.insert(k.to_string(), json!(n + 1));
+    }
+    d["compliance"] = json!({"results": comp, "counts_by_effective_state": comp_counts,
+        "note": if comp.is_empty() { "not evaluated yet — UNKNOWN, never compliant" } else { "latest per rule; WAIVED is an overlay, never PASS" }});
     Some(d)
 }
 
@@ -1714,6 +1739,22 @@ async fn collect_device_inner(
                         "masked_regions": normalized.masked_regions}),
             );
             let (pruned, _) = prune_retention(&conn, Some(device_id));
+            // M3: compliance evaluation hook after successful collection.
+            let compliance_run = evaluate_device(
+                st,
+                &conn,
+                &device,
+                actor,
+                "after-collection",
+                Some(normalized.clone()),
+            );
+            let compliance_states: Vec<Value> = compliance_run["results"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|r| json!({"rule": r["rule_name"], "state": r["effective_state"]}))
+                .collect();
             (
                 StatusCode::OK,
                 json!({"ok": true, "device": s(&device, "name"), "command": command,
@@ -1723,6 +1764,7 @@ async fn collect_device_inner(
                        "host_key_newly_pinned": outcome.host_key_newly_pinned,
                        "parser_label": normalize::PARSER_LABEL,
                        "retention_pruned": pruned,
+                       "compliance": compliance_states,
                        "stored": "AES-256-GCM encrypted, content-addressed; redacted text indexed for search"}),
             )
         }
@@ -2143,7 +2185,7 @@ fn compute_drift(
         "parser_label": if fam.is_some() { normalize::PARSER_LABEL } else { "unsupported" },
         "collection_status": device["last_collection_status"],
         "detail": detail,
-        "note": "drift only (M2); compliance verdicts are M3 and remain UNKNOWN here"
+        "note": "drift (M2); compliance is evaluated separately (M3) — UNKNOWN there is never PASS"
     }))
 }
 
@@ -2244,6 +2286,855 @@ async fn search_ep(
     Json(json!({"query": query, "results": rows,
         "note": "search index holds redacted normalized text only; raw config is never indexed"}))
     .into_response()
+}
+
+// ---------- M3: compliance rules / waivers / advisory remediation ----------
+
+fn seed_starter_rules(conn: &rusqlite::Connection) {
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM compliance_rules", [], |r| r.get(0))
+        .unwrap_or(0);
+    if count > 0 {
+        return;
+    }
+    for rule in compliance::starter_rules() {
+        let _ = insert_rule(conn, &rule, "system", true);
+    }
+}
+
+fn rule_definition(r: &Value) -> Value {
+    json!({
+        "name": s(r, "name"), "description": s(r, "description"),
+        "severity": if s(r, "severity").is_empty() { "medium".into() } else { s(r, "severity") },
+        "rule_type": s(r, "rule_type"), "pattern": s(r, "pattern"),
+        "section": s(r, "section"), "value_key": s(r, "value_key"),
+        "expected_value": s(r, "expected_value"),
+        "presence_only": r["presence_only"].as_bool().unwrap_or(
+            r["presence_only"].as_i64().unwrap_or(0) == 1),
+        "selector": r.get("selector").cloned().unwrap_or(json!({})),
+        "enabled": r["enabled"].as_bool().unwrap_or(r["enabled"].as_i64().unwrap_or(1) == 1),
+    })
+}
+
+fn insert_rule(
+    conn: &rusqlite::Connection,
+    body: &Value,
+    actor: &str,
+    builtin: bool,
+) -> Result<i64, String> {
+    let def = rule_definition(body);
+    let now = db::now();
+    conn.execute(
+        "INSERT INTO compliance_rules(name,description,severity,rule_type,pattern,section,
+           value_key,expected_value,presence_only,selector_json,enabled,builtin,version,
+           created_by,created,updated)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,1,?13,?14,?14)",
+        rusqlite::params![
+            def["name"].as_str().unwrap_or(""),
+            def["description"].as_str().unwrap_or(""),
+            def["severity"].as_str().unwrap_or("medium"),
+            def["rule_type"].as_str().unwrap_or(""),
+            def["pattern"].as_str().unwrap_or(""),
+            def["section"].as_str().unwrap_or(""),
+            def["value_key"].as_str().unwrap_or(""),
+            def["expected_value"].as_str().unwrap_or(""),
+            def["presence_only"].as_bool().unwrap_or(false) as i64,
+            def["selector"].to_string(),
+            def["enabled"].as_bool().unwrap_or(true) as i64,
+            builtin as i64,
+            actor,
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    let id = conn.last_insert_rowid();
+    let _ = conn.execute(
+        "INSERT INTO compliance_rule_versions(rule_id,version,definition_json,created_by,created)
+         VALUES(?1,1,?2,?3,?4)",
+        rusqlite::params![id, def.to_string(), actor, now],
+    );
+    Ok(id)
+}
+
+fn rule_row(conn: &rusqlite::Connection, id: i64) -> Option<Value> {
+    let mut r = db::rows_to_json(conn, "SELECT * FROM compliance_rules WHERE id=?1", &[&id])
+        .into_iter()
+        .next()?;
+    r["presence_only"] = json!(r["presence_only"].as_i64().unwrap_or(0) == 1);
+    r["enabled"] = json!(r["enabled"].as_i64().unwrap_or(0) == 1);
+    r["builtin"] = json!(r["builtin"].as_i64().unwrap_or(0) == 1);
+    Some(r)
+}
+
+async fn list_rules(State(st): State<AppState>) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    let ids: Vec<i64> = db::rows_to_json(
+        &conn,
+        "SELECT id FROM compliance_rules ORDER BY severity, name",
+        &[],
+    )
+    .iter()
+    .filter_map(|r| r["id"].as_i64())
+    .collect();
+    let rules: Vec<Value> = ids.iter().filter_map(|id| rule_row(&conn, *id)).collect();
+    Json(json!({"rules": rules,
+        "rule_types": compliance::RULE_TYPES, "severities": compliance::SEVERITIES,
+        "note": "starter rules are EXAMPLES (builtin=1): edit values/selectors or disable. Patterns are substring or glob (*); secret values are never stored in rules"}))
+    .into_response()
+}
+
+async fn create_rule(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    Json(body): Json<Value>,
+) -> Response {
+    let issues = compliance::validate_rule(&body);
+    if !issues.is_empty() {
+        return err_issues(issues);
+    }
+    let conn = st.db.0.lock().unwrap();
+    match insert_rule(&conn, &body, &a.username, false) {
+        Ok(id) => {
+            db::audit(
+                &conn,
+                &a.username,
+                "compliance.rule.create",
+                &format!("rule:{}", s(&body, "name")),
+                &json!({"version": 1, "rule_type": s(&body, "rule_type")}),
+            );
+            (StatusCode::CREATED, Json(rule_row(&conn, id).unwrap())).into_response()
+        }
+        Err(e) => err(StatusCode::CONFLICT, &format!("create rule failed: {e}")),
+    }
+}
+
+async fn get_rule(State(st): State<AppState>, AxPath(id): AxPath<i64>) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    match rule_row(&conn, id) {
+        Some(r) => {
+            let versions = db::rows_to_json(
+                &conn,
+                "SELECT version, definition, created_by, created FROM compliance_rule_versions
+                 WHERE rule_id=?1 ORDER BY version",
+                &[&id],
+            );
+            Json(json!({"rule": r, "versions": versions})).into_response()
+        }
+        None => err(StatusCode::NOT_FOUND, "rule not found"),
+    }
+}
+
+async fn update_rule(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+    Json(body): Json<Value>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    let Some(cur) = rule_row(&conn, id) else {
+        return err(StatusCode::NOT_FOUND, "rule not found");
+    };
+    // merge supplied fields over current definition
+    let mut merged = rule_definition(&cur);
+    for k in [
+        "name",
+        "description",
+        "severity",
+        "rule_type",
+        "pattern",
+        "section",
+        "value_key",
+        "expected_value",
+        "presence_only",
+        "selector",
+        "enabled",
+    ] {
+        if body.get(k).is_some() {
+            merged[k] = body[k].clone();
+        }
+    }
+    let issues = compliance::validate_rule(&merged);
+    if !issues.is_empty() {
+        return err_issues(issues);
+    }
+    let def = rule_definition(&merged);
+    let changed = def != rule_definition(&cur);
+    let version = if changed {
+        cur["version"].as_i64().unwrap_or(1) + 1
+    } else {
+        cur["version"].as_i64().unwrap_or(1)
+    };
+    if let Err(e) = conn.execute(
+        "UPDATE compliance_rules SET name=?1,description=?2,severity=?3,rule_type=?4,pattern=?5,
+           section=?6,value_key=?7,expected_value=?8,presence_only=?9,selector_json=?10,
+           enabled=?11,version=?12,updated=?13 WHERE id=?14",
+        rusqlite::params![
+            def["name"].as_str().unwrap_or(""),
+            def["description"].as_str().unwrap_or(""),
+            def["severity"].as_str().unwrap_or("medium"),
+            def["rule_type"].as_str().unwrap_or(""),
+            def["pattern"].as_str().unwrap_or(""),
+            def["section"].as_str().unwrap_or(""),
+            def["value_key"].as_str().unwrap_or(""),
+            def["expected_value"].as_str().unwrap_or(""),
+            def["presence_only"].as_bool().unwrap_or(false) as i64,
+            def["selector"].to_string(),
+            def["enabled"].as_bool().unwrap_or(true) as i64,
+            version,
+            db::now(),
+            id
+        ],
+    ) {
+        return err(StatusCode::CONFLICT, &format!("update rule failed: {e}"));
+    }
+    if changed {
+        let _ = conn.execute(
+            "INSERT INTO compliance_rule_versions(rule_id,version,definition_json,created_by,created)
+             VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![id, version, def.to_string(), a.username, db::now()],
+        );
+    }
+    db::audit(
+        &conn,
+        &a.username,
+        "compliance.rule.update",
+        &format!("rule:{}", def["name"].as_str().unwrap_or("")),
+        &json!({"version": version, "enabled": def["enabled"]}),
+    );
+    Json(rule_row(&conn, id).unwrap()).into_response()
+}
+
+async fn delete_rule(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    let Some(r) = rule_row(&conn, id) else {
+        return err(StatusCode::NOT_FOUND, "rule not found");
+    };
+    let _ = conn.execute(
+        "DELETE FROM compliance_rule_versions WHERE rule_id=?1",
+        rusqlite::params![id],
+    );
+    let _ = conn.execute(
+        "DELETE FROM compliance_rules WHERE id=?1",
+        rusqlite::params![id],
+    );
+    db::audit(
+        &conn,
+        &a.username,
+        "compliance.rule.delete",
+        &format!("rule:{}", s(&r, "name")),
+        &json!({}),
+    );
+    Json(json!({"ok": true,
+        "note": "historical results keep rule_id/version + evidence; disable instead of delete to keep the rule"})).into_response()
+}
+
+/// Active waiver for (rule, device), if any. Expired/revoked never apply.
+fn active_waiver(conn: &rusqlite::Connection, rule_id: i64, device: &Value) -> Option<Value> {
+    let rows = db::rows_to_json(
+        conn,
+        "SELECT * FROM compliance_waivers WHERE rule_id=?1 AND revoked=0 AND expires>?2
+         ORDER BY id DESC",
+        &[&rule_id, &db::now()],
+    );
+    let fam = normalize::family_for(&s(device, "vendor"), &s(device, "os_family"));
+    rows.into_iter().find(|w| match w["device_id"].as_i64() {
+        Some(did) => did == device["id"].as_i64().unwrap_or(-1),
+        None => compliance::selector_applies(&w["selector"], device, fam),
+    })
+}
+
+fn decorate_result(conn: &rusqlite::Connection, mut r: Value) -> Value {
+    let device = device_row(conn, r["device_id"].as_i64().unwrap_or(0))
+        .unwrap_or_else(|| json!({"id": r["device_id"], "name": r["device_name"]}));
+    let base = r["state"].as_str().unwrap_or("UNKNOWN").to_string();
+    let waiver = if base == "PASS" {
+        None
+    } else {
+        active_waiver(conn, r["rule_id"].as_i64().unwrap_or(0), &device)
+    };
+    r["effective_state"] = json!(if waiver.is_some() { "WAIVED" } else { &base });
+    r["waived"] = json!(waiver.is_some());
+    r["waiver"] = waiver.unwrap_or(Value::Null);
+    r
+}
+
+/// Evaluate all enabled applicable rules for one device; store run+results.
+/// `norm_override` is used right after collection (config already in hand).
+fn evaluate_device(
+    st: &AppState,
+    conn: &rusqlite::Connection,
+    device: &Value,
+    actor: &str,
+    trigger: &str,
+    norm_override: Option<normalize::Normalized>,
+) -> Value {
+    let device_id = device["id"].as_i64().unwrap_or(0);
+    let fam = normalize::family_for(&s(device, "vendor"), &s(device, "os_family"));
+    let backup = latest_backup(conn, device_id);
+    let ttl = setting_i64(conn, "staleness_ttl_secs", 86400);
+    let age = backup
+        .as_ref()
+        .map(|b| db::now() - b["created"].as_i64().unwrap_or(0))
+        .unwrap_or(0);
+    let mut decrypt_error: Option<String> = None;
+    let norm = match norm_override {
+        Some(n) => Some(n),
+        None => match (&backup, fam) {
+            (Some(b), Some(_)) if age <= ttl => match decrypt_backup(st, conn, b) {
+                Ok(raw) => Some(normalize::normalize(
+                    &raw,
+                    &s(device, "vendor"),
+                    &s(device, "os_family"),
+                )),
+                Err(_) => {
+                    decrypt_error = Some(
+                        "backup cannot be decrypted with configured key; no verdict claimed".into(),
+                    );
+                    None
+                }
+            },
+            _ => None,
+        },
+    };
+    let ctx = compliance::EvalContext {
+        supported: fam.is_some(),
+        has_backup: backup.is_some(),
+        backup_age_secs: age,
+        staleness_ttl_secs: ttl,
+        backup_id: backup.as_ref().and_then(|b| b["id"].as_i64()),
+        backup_hash: backup
+            .as_ref()
+            .and_then(|b| b["blob_hash"].as_str().map(|x| x.to_string())),
+        collected_at: backup.as_ref().and_then(|b| b["created"].as_i64()),
+    };
+    let rule_ids: Vec<i64> = db::rows_to_json(
+        conn,
+        "SELECT id FROM compliance_rules WHERE enabled=1 ORDER BY id",
+        &[],
+    )
+    .iter()
+    .filter_map(|r| r["id"].as_i64())
+    .collect();
+    let _ = conn.execute(
+        "INSERT INTO compliance_runs(trigger,actor,device_id,created) VALUES(?1,?2,?3,?4)",
+        rusqlite::params![trigger, actor, device_id, db::now()],
+    );
+    let run_id = conn.last_insert_rowid();
+    let mut results = vec![];
+    let mut evaluated_rules = 0;
+    for rid in rule_ids {
+        let Some(rule) = rule_row(conn, rid) else {
+            continue;
+        };
+        if !compliance::selector_applies(&rule["selector"], device, fam) {
+            continue;
+        }
+        evaluated_rules += 1;
+        let mut res = compliance::evaluate(&rule, norm.as_ref(), &ctx);
+        if let Some(e) = &decrypt_error {
+            if res["state"].as_str() == Some("UNKNOWN") {
+                res["reason"] = json!(e);
+            }
+        }
+        let _ = conn.execute(
+            "INSERT INTO compliance_results(run_id,rule_id,rule_version,device_id,state,reason,
+               evidence_json,backup_id,backup_hash,evaluated)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            rusqlite::params![
+                run_id,
+                rid,
+                rule["version"].as_i64().unwrap_or(1),
+                device_id,
+                res["state"].as_str().unwrap_or("UNKNOWN"),
+                res["reason"].as_str().unwrap_or(""),
+                res["evidence"].to_string(),
+                ctx.backup_id,
+                ctx.backup_hash,
+                db::now()
+            ],
+        );
+        let result_id = conn.last_insert_rowid();
+        let row = db::rows_to_json(
+            conn,
+            "SELECT r.*, ru.name AS rule_name, ru.severity, d.name AS device_name
+             FROM compliance_results r
+             LEFT JOIN compliance_rules ru ON ru.id=r.rule_id
+             JOIN devices d ON d.id=r.device_id WHERE r.id=?1",
+            &[&result_id],
+        )
+        .into_iter()
+        .next()
+        .unwrap_or(res);
+        results.push(decorate_result(conn, row));
+    }
+    let _ = conn.execute(
+        "UPDATE compliance_runs SET rules_evaluated=?1, results_count=?2 WHERE id=?3",
+        rusqlite::params![evaluated_rules, results.len() as i64, run_id],
+    );
+    db::audit(
+        conn,
+        actor,
+        "compliance.evaluate",
+        &format!("device:{}", s(device, "name")),
+        &json!({"trigger": trigger, "run_id": run_id, "results": results.len(),
+                "states": results.iter().map(|r| r["effective_state"].clone()).collect::<Vec<_>>() }),
+    );
+    json!({"run_id": run_id, "device_id": device_id, "device": s(device, "name"),
+           "trigger": trigger, "results": results,
+           "parser_label": if fam.is_some() { normalize::PARSER_LABEL } else { "unsupported" },
+           "note": "PASS/FAIL/UNKNOWN/STALE/UNSUPPORTED; WAIVED is an active-waiver overlay, never PASS"})
+}
+
+async fn evaluate_ep(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    Json(body): Json<Value>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    if let Some(did) = body["device_id"].as_i64() {
+        let Some(device) = device_row(&conn, did) else {
+            return err(StatusCode::NOT_FOUND, "device not found");
+        };
+        return Json(evaluate_device(
+            &st,
+            &conn,
+            &device,
+            &a.username,
+            "manual",
+            None,
+        ))
+        .into_response();
+    }
+    let devices = db::rows_to_json(&conn, "SELECT * FROM devices ORDER BY name", &[]);
+    let runs: Vec<Value> = devices
+        .iter()
+        .map(|d| evaluate_device(&st, &conn, d, &a.username, "manual", None))
+        .collect();
+    Json(json!({"runs": runs})).into_response()
+}
+
+async fn list_results(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    let latest_only = q.get("latest").map(|v| v != "false").unwrap_or(true);
+    let mut sql = String::from(
+        "SELECT r.*, ru.name AS rule_name, ru.severity, ru.rule_type, d.name AS device_name
+         FROM compliance_results r
+         LEFT JOIN compliance_rules ru ON ru.id=r.rule_id
+         JOIN devices d ON d.id=r.device_id WHERE 1=1",
+    );
+    if latest_only {
+        sql.push_str(
+            " AND r.id IN (SELECT MAX(id) FROM compliance_results GROUP BY rule_id, device_id)",
+        );
+    }
+    let device_id = q.get("device_id").and_then(|v| v.parse::<i64>().ok());
+    let rule_id = q.get("rule_id").and_then(|v| v.parse::<i64>().ok());
+    if device_id.is_some() {
+        sql.push_str(" AND r.device_id=?1");
+    }
+    if rule_id.is_some() {
+        sql.push_str(if device_id.is_some() {
+            " AND r.rule_id=?2"
+        } else {
+            " AND r.rule_id=?1"
+        });
+    }
+    sql.push_str(" ORDER BY d.name, ru.severity, ru.name LIMIT 500");
+    let rows = match (device_id, rule_id) {
+        (Some(d), Some(r)) => db::rows_to_json(&conn, &sql, &[&d, &r]),
+        (Some(d), None) => db::rows_to_json(&conn, &sql, &[&d]),
+        (None, Some(r)) => db::rows_to_json(&conn, &sql, &[&r]),
+        (None, None) => db::rows_to_json(&conn, &sql, &[]),
+    };
+    let mut results: Vec<Value> = rows
+        .into_iter()
+        .map(|r| decorate_result(&conn, r))
+        .collect();
+    if let Some(want) = q.get("state") {
+        results.retain(|r| r["effective_state"].as_str() == Some(want.as_str()));
+    }
+    let mut counts = serde_json::Map::new();
+    for r in &results {
+        let k = r["effective_state"].as_str().unwrap_or("UNKNOWN");
+        let n = counts.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+        counts.insert(k.to_string(), json!(n + 1));
+    }
+    Json(json!({"results": results, "counts_by_effective_state": counts,
+        "latest_only": latest_only,
+        "note": "state = base verdict; effective_state applies active waivers (WAIVED, never PASS)"}))
+    .into_response()
+}
+
+async fn list_runs(State(st): State<AppState>) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    Json(json!({"runs": db::rows_to_json(&conn,
+        "SELECT r.*, d.name AS device_name FROM compliance_runs r
+         LEFT JOIN devices d ON d.id=r.device_id ORDER BY r.id DESC LIMIT 100", &[])}))
+    .into_response()
+}
+
+// ---------- waivers ----------
+
+async fn list_waivers(State(st): State<AppState>) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    let now = db::now();
+    let rows = db::rows_to_json(
+        &conn,
+        "SELECT w.*, ru.name AS rule_name, d.name AS device_name
+         FROM compliance_waivers w
+         LEFT JOIN compliance_rules ru ON ru.id=w.rule_id
+         LEFT JOIN devices d ON d.id=w.device_id ORDER BY w.id DESC",
+        &[],
+    );
+    let waivers: Vec<Value> = rows
+        .into_iter()
+        .map(|mut w| {
+            let active =
+                w["revoked"].as_i64().unwrap_or(0) == 0 && w["expires"].as_i64().unwrap_or(0) > now;
+            w["active"] = json!(active);
+            w["state"] = json!(if w["revoked"].as_i64().unwrap_or(0) == 1 {
+                "REVOKED"
+            } else if active {
+                "ACTIVE"
+            } else {
+                "EXPIRED"
+            });
+            w
+        })
+        .collect();
+    Json(json!({"waivers": waivers,
+        "note": "expired/revoked waivers never apply; waived results show WAIVED, never PASS"}))
+    .into_response()
+}
+
+async fn create_waiver(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(rule_id) = body["rule_id"].as_i64() else {
+        return err(StatusCode::BAD_REQUEST, "rule_id required");
+    };
+    if s(&body, "reason").is_empty() {
+        return err(StatusCode::BAD_REQUEST, "reason required for a waiver");
+    }
+    let expires = body["expires_at"]
+        .as_i64()
+        .or_else(|| body["expires_in_secs"].as_i64().map(|n| db::now() + n));
+    let Some(expires) = expires else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "expiry required: expires_at (unix) or expires_in_secs — waivers always expire",
+        );
+    };
+    if expires <= db::now() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "waiver expiry must be in the future",
+        );
+    }
+    let conn = st.db.0.lock().unwrap();
+    if rule_row(&conn, rule_id).is_none() {
+        return err(StatusCode::NOT_FOUND, "rule not found");
+    }
+    if let Some(did) = body["device_id"].as_i64() {
+        if device_row(&conn, did).is_none() {
+            return err(StatusCode::NOT_FOUND, "device not found");
+        }
+    }
+    let owner = {
+        let o = s(&body, "owner");
+        if o.is_empty() {
+            a.username.clone()
+        } else {
+            o
+        }
+    };
+    let _ = conn.execute(
+        "INSERT INTO compliance_waivers(rule_id,device_id,selector_json,reason,owner,expires,
+           revoked,created_by,created) VALUES(?1,?2,?3,?4,?5,?6,0,?7,?8)",
+        rusqlite::params![
+            rule_id,
+            body["device_id"].as_i64(),
+            body.get("selector")
+                .cloned()
+                .unwrap_or(json!({}))
+                .to_string(),
+            s(&body, "reason"),
+            owner,
+            expires,
+            a.username,
+            db::now()
+        ],
+    );
+    let id = conn.last_insert_rowid();
+    db::audit(
+        &conn,
+        &a.username,
+        "compliance.waiver.create",
+        &format!("waiver:{id}"),
+        &json!({"rule_id": rule_id, "device_id": body["device_id"], "expires": expires}),
+    );
+    let w = db::rows_to_json(
+        &conn,
+        "SELECT * FROM compliance_waivers WHERE id=?1",
+        &[&id],
+    )
+    .into_iter()
+    .next()
+    .unwrap_or(json!({}));
+    (StatusCode::CREATED, Json(w)).into_response()
+}
+
+async fn revoke_waiver(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    let n = conn
+        .execute(
+            "UPDATE compliance_waivers SET revoked=1 WHERE id=?1",
+            rusqlite::params![id],
+        )
+        .unwrap_or(0);
+    if n == 0 {
+        return err(StatusCode::NOT_FOUND, "waiver not found");
+    }
+    db::audit(
+        &conn,
+        &a.username,
+        "compliance.waiver.revoke",
+        &format!("waiver:{id}"),
+        &json!({}),
+    );
+    Json(json!({"ok": true, "state": "REVOKED"})).into_response()
+}
+
+// ---------- advisory remediation plans (no execution in M3) ----------
+
+fn plan_row(conn: &rusqlite::Connection, id: i64) -> Option<Value> {
+    db::rows_to_json(
+        conn,
+        "SELECT p.*, d.name AS device_name FROM remediation_plans p
+         JOIN devices d ON d.id=p.device_id WHERE p.id=?1",
+        &[&id],
+    )
+    .into_iter()
+    .next()
+}
+
+async fn generate_plan_ep(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(device_id) = body["device_id"].as_i64() else {
+        return err(StatusCode::BAD_REQUEST, "device_id required");
+    };
+    let include_drift = body["include_drift"].as_bool().unwrap_or(true);
+    let conn = st.db.0.lock().unwrap();
+    let Some(device) = device_row(&conn, device_id) else {
+        return err(StatusCode::NOT_FOUND, "device not found");
+    };
+    // Fresh evaluation first so the plan pins current evidence.
+    let run = evaluate_device(&st, &conn, &device, &a.username, "remediation", None);
+    let fam = normalize::family_for(&s(&device, "vendor"), &s(&device, "os_family"));
+    let mut items: Vec<Value> = vec![];
+    let mut rule_versions = vec![];
+    for r in run["results"].as_array().cloned().unwrap_or_default() {
+        if r["state"].as_str() != Some("FAIL") {
+            continue;
+        }
+        // Waived failures are acknowledged: listed, no remediation line.
+        if r["waived"].as_bool().unwrap_or(false) {
+            items.push(json!({"action": "guidance", "section": "", "line": Value::Null,
+                "guidance": format!("rule '{}' FAIL is under an active waiver; no remediation generated",
+                    r["rule_name"].as_str().unwrap_or("")),
+                "rule_id": r["rule_id"], "rule_name": r["rule_name"], "executable": false}));
+            continue;
+        }
+        if let Some(rule) = rule_row(&conn, r["rule_id"].as_i64().unwrap_or(0)) {
+            rule_versions.push(json!({"rule_id": rule["id"], "version": rule["version"]}));
+            items.extend(compliance::remediation_for_result(&rule, &r, fam));
+        }
+    }
+    let drift = latest_drift(&conn, device_id);
+    if include_drift {
+        if let Some(d) = &drift {
+            items.extend(compliance::remediation_for_drift(&d["detail"], fam));
+        }
+    }
+    // dedup identical action+section+line
+    let mut seen = HashSet::new();
+    items.retain(|i| {
+        seen.insert(format!(
+            "{}|{}|{}|{}",
+            i["action"].as_str().unwrap_or(""),
+            i["section"].as_str().unwrap_or(""),
+            i["line"].as_str().unwrap_or(""),
+            i["guidance"].as_str().unwrap_or("")
+        ))
+    });
+    let backup = latest_backup(&conn, device_id);
+    let latest_render = db::rows_to_json(
+        &conn,
+        "SELECT id, hash, template_id, template_version FROM renders
+         WHERE device_id=?1 ORDER BY id DESC LIMIT 1",
+        &[&device_id],
+    )
+    .into_iter()
+    .next();
+    let inputs = json!({
+        "device_id": device_id, "device": s(&device, "name"),
+        "evaluation_run_id": run["run_id"],
+        "rule_versions": rule_versions,
+        "backup_id": backup.as_ref().and_then(|b| b["id"].as_i64()),
+        "backup_hash": backup.as_ref().and_then(|b| b["blob_hash"].clone().into()),
+        "intended_render": latest_render,
+        "drift_id": drift.as_ref().and_then(|d| d["id"].as_i64()),
+        "drift_state": drift.as_ref().map(|d| d["state"].clone()),
+        "include_drift": include_drift,
+        "parser_label": if fam.is_some() { normalize::PARSER_LABEL } else { "unsupported" },
+    });
+    let mut diff_text = String::from(
+        "! ForgeCTM remediation plan — ADVISORY ONLY (M3), not executable,\n\
+         ! never sent to a device. Parser: simulated_fixture_tested.\n",
+    );
+    for i in &items {
+        let section = i["section"].as_str().unwrap_or("");
+        if !section.is_empty() && section != "global" {
+            diff_text.push_str(&format!("! section: {section}\n"));
+        }
+        match i["action"].as_str().unwrap_or("") {
+            "add" | "replace" => {
+                diff_text.push_str(&format!("+ {}\n", i["line"].as_str().unwrap_or("")))
+            }
+            "remove" => diff_text.push_str(&format!("- {}\n", i["line"].as_str().unwrap_or(""))),
+            _ => diff_text.push_str(&format!("! {}\n", i["guidance"].as_str().unwrap_or(""))),
+        }
+    }
+    // belt and braces: export/diff text is redacted even though items
+    // are built from redacted evidence and secret lines are never emitted
+    let diff_text = render::redact_config(&diff_text);
+    let hash = render::sha256_hex(
+        &json!({"inputs": inputs, "items": items, "diff_text": diff_text}).to_string(),
+    );
+    let version = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version),0)+1 FROM remediation_plans WHERE device_id=?1",
+            rusqlite::params![device_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(1);
+    let _ = conn.execute(
+        "INSERT INTO remediation_plans(device_id,version,hash,advisory,executable,inputs_json,
+           items_json,diff_text,created_by,created) VALUES(?1,?2,?3,1,0,?4,?5,?6,?7,?8)",
+        rusqlite::params![
+            device_id,
+            version,
+            hash,
+            inputs.to_string(),
+            Value::Array(items.clone()).to_string(),
+            diff_text,
+            a.username,
+            db::now()
+        ],
+    );
+    let id = conn.last_insert_rowid();
+    db::audit(
+        &conn,
+        &a.username,
+        "remediation.plan.generate",
+        &format!("device:{}", s(&device, "name")),
+        &json!({"plan_id": id, "version": version, "hash": hash, "items": items.len(),
+                "advisory": true, "executable": false}),
+    );
+    let mut plan = plan_row(&conn, id).unwrap_or(json!({}));
+    plan["advisory"] = json!(true);
+    plan["executable"] = json!(false);
+    plan["label"] = json!(
+        "ADVISORY ONLY — not executable, never sent to a device in M3 (push is M4 via RunForge)"
+    );
+    (StatusCode::CREATED, Json(plan)).into_response()
+}
+
+async fn list_plans(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    let rows = match q.get("device_id").and_then(|v| v.parse::<i64>().ok()) {
+        Some(did) => db::rows_to_json(
+            &conn,
+            "SELECT p.*, d.name AS device_name FROM remediation_plans p
+             JOIN devices d ON d.id=p.device_id WHERE p.device_id=?1 ORDER BY p.version DESC",
+            &[&did],
+        ),
+        None => db::rows_to_json(
+            &conn,
+            "SELECT p.*, d.name AS device_name FROM remediation_plans p
+             JOIN devices d ON d.id=p.device_id ORDER BY p.id DESC LIMIT 100",
+            &[],
+        ),
+    };
+    Json(json!({"plans": rows, "advisory": true, "executable": false})).into_response()
+}
+
+async fn get_plan(State(st): State<AppState>, AxPath(id): AxPath<i64>) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    match plan_row(&conn, id) {
+        Some(mut p) => {
+            p["advisory"] = json!(true);
+            p["executable"] = json!(false);
+            Json(p).into_response()
+        }
+        None => err(StatusCode::NOT_FOUND, "remediation plan not found"),
+    }
+}
+
+async fn export_plan(State(st): State<AppState>, AxPath(id): AxPath<i64>) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    match plan_row(&conn, id) {
+        Some(p) => {
+            let text = format!(
+                "! ForgeCTM remediation plan #{} v{} device={} hash={}\n\
+                 ! ADVISORY ONLY — not executable, redacted export\n{}",
+                p["id"],
+                p["version"],
+                p["device_name"].as_str().unwrap_or(""),
+                p["hash"].as_str().unwrap_or(""),
+                render::redact_config(p["diff_text"].as_str().unwrap_or(""))
+            );
+            ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+        }
+        None => err(StatusCode::NOT_FOUND, "remediation plan not found"),
+    }
+}
+
+fn compliance_counts(conn: &rusqlite::Connection) -> Value {
+    let rows = db::rows_to_json(
+        conn,
+        "SELECT r.*, d.name AS device_name FROM compliance_results r
+         JOIN devices d ON d.id=r.device_id
+         WHERE r.id IN (SELECT MAX(id) FROM compliance_results GROUP BY rule_id, device_id)",
+        &[],
+    );
+    let mut counts = serde_json::Map::new();
+    for r in rows {
+        let d = decorate_result(conn, r);
+        let k = d["effective_state"].as_str().unwrap_or("UNKNOWN");
+        let n = counts.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+        counts.insert(k.to_string(), json!(n + 1));
+    }
+    Value::Object(counts)
 }
 
 // ---------- settings ----------
@@ -2357,7 +3248,7 @@ async fn health(State(st): State<AppState>) -> Response {
     );
     Json(
         json!({"status": "ok", "service": "forgectm", "version": env!("CARGO_PKG_VERSION"),
-        "milestone": "M2", "mode": if st.ui_enabled { "gui+api" } else { "api-only" },
+        "milestone": "M3", "mode": if st.ui_enabled { "gui+api" } else { "api-only" },
         "gui": st.ui_enabled, "db": "sqlite-wal",
         "templates": count("SELECT COUNT(*) FROM templates"),
         "devices": count("SELECT COUNT(*) FROM devices"),
@@ -2368,8 +3259,11 @@ async fn health(State(st): State<AppState>) -> Response {
         "backup_key_configured": st.backup_key.is_ok(),
         "backup_key_error": st.backup_key.as_ref().err(),
         "capability_matrix_version": capability::matrix()["matrix_version"],
-        "not_in_m2": ["compliance/remediation (M3)", "push via RunForge (M4)",
-                      "ZTP (M5)", "live ForgeSoT/RunForge/vault"]}),
+        "compliance_latest_by_effective_state": compliance_counts(&conn),
+        "compliance_rules": count("SELECT COUNT(*) FROM compliance_rules WHERE enabled=1"),
+        "remediation_plans": count("SELECT COUNT(*) FROM remediation_plans"),
+        "not_in_m3": ["push via RunForge (M4)", "ZTP (M5)",
+                      "live ForgeSoT/RunForge/vault"]}),
     )
     .into_response()
 }
@@ -2531,6 +3425,65 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "Collection/retention/staleness/backup-key status",
     ),
     ("PUT", "/api/settings", "Update retention/staleness (admin)"),
+    (
+        "GET",
+        "/api/compliance/rules",
+        "List compliance rules (starter pack = examples)",
+    ),
+    ("POST", "/api/compliance/rules", "Create compliance rule"),
+    ("GET", "/api/compliance/rules/{id}", "Rule + versions"),
+    (
+        "PUT",
+        "/api/compliance/rules/{id}",
+        "Update rule (new version on change)",
+    ),
+    (
+        "DELETE",
+        "/api/compliance/rules/{id}",
+        "Delete rule (history kept)",
+    ),
+    (
+        "POST",
+        "/api/compliance/evaluate",
+        "Evaluate rules (one device or all)",
+    ),
+    (
+        "GET",
+        "/api/compliance/results",
+        "Latest results (?device_id=&rule_id=&state=&latest=false)",
+    ),
+    ("GET", "/api/compliance/runs", "Evaluation run history"),
+    (
+        "GET",
+        "/api/compliance/waivers",
+        "Waivers with ACTIVE/EXPIRED/REVOKED state",
+    ),
+    (
+        "POST",
+        "/api/compliance/waivers",
+        "Create waiver (reason + expiry required)",
+    ),
+    ("DELETE", "/api/compliance/waivers/{id}", "Revoke waiver"),
+    (
+        "POST",
+        "/api/remediation-plans",
+        "Generate advisory remediation plan (never executed)",
+    ),
+    (
+        "GET",
+        "/api/remediation-plans",
+        "List advisory plans (?device_id=)",
+    ),
+    (
+        "GET",
+        "/api/remediation-plans/{id}",
+        "One advisory plan (pinned inputs + hash)",
+    ),
+    (
+        "GET",
+        "/api/remediation-plans/{id}/export",
+        "Redacted advisory plan export (text)",
+    ),
     ("GET", "/api/audit", "Audit log with actor"),
 ];
 
@@ -2547,7 +3500,7 @@ fn openapi() -> Value {
     }
     json!({"openapi": "3.0.3",
         "info": {"title": "ForgeCTM API", "version": env!("CARGO_PKG_VERSION"),
-                 "description": "M2 templates+render+read-only collection+encrypted backup+drift. Auth on every route except login. GUI is only an API client; same API in serve and serve --no-ui."},
+                 "description": "M3 templates+render+read-only collection+encrypted backup+drift+compliance+advisory remediation. Auth on every route except login. GUI is only an API client; same API in serve and serve --no-ui."},
         "paths": paths,
         "components": {"securitySchemes": {"bearerAuth":
             {"type": "http", "scheme": "bearer", "description": "Session token from /api/auth/login or API token"}}}})
@@ -2564,7 +3517,7 @@ async fn docs_ep() -> Response {
             "<tr><td><b>{m}</b></td><td><code>{p}</code></td><td>{s}</td></tr>"
         ));
     }
-    Html(format!("<!doctype html><title>ForgeCTM API</title><style>body{{font-family:system-ui;margin:24px}}table{{border-collapse:collapse}}td{{padding:6px 10px;border-bottom:1px solid #ddd}}</style><h1>ForgeCTM API (M1)</h1><p>Auth: <code>Authorization: Bearer &lt;token&gt;</code> on every route except login. Spec: <code>/api/openapi.json</code></p><table>{rows}</table>")).into_response()
+    Html(format!("<!doctype html><title>ForgeCTM API</title><style>body{{font-family:system-ui;margin:24px}}table{{border-collapse:collapse}}td{{padding:6px 10px;border-bottom:1px solid #ddd}}</style><h1>ForgeCTM API (M3)</h1><p>Auth: <code>Authorization: Bearer &lt;token&gt;</code> on every route except login. Spec: <code>/api/openapi.json</code></p><table>{rows}</table>")).into_response()
 }
 
 async fn gui_root(State(st): State<AppState>) -> Response {
@@ -2635,6 +3588,25 @@ fn router(state: AppState) -> Router {
         .route("/api/drift", get(list_drift).post(compute_drift_ep))
         .route("/api/search", get(search_ep))
         .route("/api/settings", get(get_settings_ep).put(put_settings_ep))
+        .route("/api/compliance/rules", get(list_rules).post(create_rule))
+        .route(
+            "/api/compliance/rules/:id",
+            get(get_rule).put(update_rule).delete(delete_rule),
+        )
+        .route("/api/compliance/evaluate", post(evaluate_ep))
+        .route("/api/compliance/results", get(list_results))
+        .route("/api/compliance/runs", get(list_runs))
+        .route(
+            "/api/compliance/waivers",
+            get(list_waivers).post(create_waiver),
+        )
+        .route("/api/compliance/waivers/:id", delete(revoke_waiver))
+        .route(
+            "/api/remediation-plans",
+            get(list_plans).post(generate_plan_ep),
+        )
+        .route("/api/remediation-plans/:id", get(get_plan))
+        .route("/api/remediation-plans/:id/export", get(export_plan))
         .route("/api/audit", get(list_audit))
         .layer(middleware::from_fn_with_state(state.clone(), auth_mw));
     Router::new()
@@ -2689,7 +3661,7 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("version") | Some("--version") => {
-            println!("forgectm {} (M2)", env!("CARGO_PKG_VERSION"));
+            println!("forgectm {} (M3)", env!("CARGO_PKG_VERSION"));
         }
         Some("admin") => std::process::exit(admin_cli(&args[2..])),
         Some("fake-device") => {
@@ -2786,7 +3758,7 @@ async fn main() {
                 .await
                 .expect("bind failed");
             eprintln!(
-                "[forgectm] M2 {} listening on http://{bind}:{port} data={} auth=required",
+                "[forgectm] M3 {} listening on http://{bind}:{port} data={} auth=required",
                 if ui_enabled {
                     "GUI+API"
                 } else {

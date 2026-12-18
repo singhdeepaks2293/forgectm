@@ -96,7 +96,49 @@ pub fn open(data_dir: &Path) -> Db {
            detail_json TEXT NOT NULL DEFAULT '{}',
            computed_by TEXT NOT NULL, computed INTEGER NOT NULL);
          CREATE VIRTUAL TABLE IF NOT EXISTS config_search USING fts5(
-           device_name, backup_id UNINDEXED, redacted_text);",
+           device_name, backup_id UNINDEXED, redacted_text);
+         -- M3: compliance rules + waivers + advisory remediation plans
+         CREATE TABLE IF NOT EXISTS compliance_rules(
+           id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+           description TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT 'medium',
+           rule_type TEXT NOT NULL, pattern TEXT NOT NULL DEFAULT '',
+           section TEXT NOT NULL DEFAULT '', value_key TEXT NOT NULL DEFAULT '',
+           expected_value TEXT NOT NULL DEFAULT '',
+           presence_only INTEGER NOT NULL DEFAULT 0,
+           selector_json TEXT NOT NULL DEFAULT '{}',
+           enabled INTEGER NOT NULL DEFAULT 1, builtin INTEGER NOT NULL DEFAULT 0,
+           version INTEGER NOT NULL DEFAULT 1,
+           created_by TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS compliance_rule_versions(
+           id INTEGER PRIMARY KEY, rule_id INTEGER NOT NULL, version INTEGER NOT NULL,
+           definition_json TEXT NOT NULL, created_by TEXT NOT NULL, created INTEGER NOT NULL,
+           UNIQUE(rule_id, version));
+         CREATE TABLE IF NOT EXISTS compliance_runs(
+           id INTEGER PRIMARY KEY, trigger TEXT NOT NULL, actor TEXT NOT NULL,
+           device_id INTEGER, rules_evaluated INTEGER NOT NULL DEFAULT 0,
+           results_count INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS compliance_results(
+           id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL,
+           rule_id INTEGER NOT NULL, rule_version INTEGER NOT NULL,
+           device_id INTEGER NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL,
+           evidence_json TEXT NOT NULL DEFAULT '{}',
+           backup_id INTEGER, backup_hash TEXT,
+           evaluated INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS compliance_waivers(
+           id INTEGER PRIMARY KEY, rule_id INTEGER NOT NULL,
+           device_id INTEGER, selector_json TEXT NOT NULL DEFAULT '{}',
+           reason TEXT NOT NULL, owner TEXT NOT NULL,
+           expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0,
+           created_by TEXT NOT NULL, created INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS remediation_plans(
+           id INTEGER PRIMARY KEY, device_id INTEGER NOT NULL,
+           version INTEGER NOT NULL, hash TEXT NOT NULL,
+           advisory INTEGER NOT NULL DEFAULT 1, executable INTEGER NOT NULL DEFAULT 0,
+           inputs_json TEXT NOT NULL DEFAULT '{}',
+           items_json TEXT NOT NULL DEFAULT '[]',
+           diff_text TEXT NOT NULL DEFAULT '',
+           created_by TEXT NOT NULL, created INTEGER NOT NULL,
+           UNIQUE(device_id, version));",
     )
     .expect("init schema");
     // M2 device columns (migration for M1 databases; collection default-OFF)
