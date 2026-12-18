@@ -11,9 +11,9 @@ POC approved as final UI direction. Milestones are owner-gated.
 - Middle layer only: ForgeSoT = data, RunForge = execution,
   ForgeCTM = templates/intended config/backup/drift/compliance/ZTP.
   No new SoT, no second runner, no direct SSH push ever.
-- M1 = templates + layered variables + render preview + diff.
-  No device contact in M1. M2 collection/backup/drift, M3
-  compliance/remediation, M4 push via RunForge, M5 ZTP — do not
+- M1 = templates + layered variables + render preview + diff (built).
+  M2 = read-only collection + encrypted backup + drift (built).
+  M3 compliance/remediation, M4 push via RunForge, M5 ZTP — do not
   start a milestone early.
 
 ## Hard rules
@@ -37,13 +37,25 @@ POC approved as final UI direction. Milestones are owner-gated.
    file). No second matrix or secrets scheme.
 6. **Single writer.** One server process per data dir (SQLite WAL,
    busy_timeout, short transactions). No multi-writer HA claims.
-7. **Tests before done.** `cargo test` (incl. corpus parity gate in
-   `tests/corpus_parity.rs`) + `python3 scripts/e2e.py` both modes
-   before calling anything complete. Honest verified/simulated
-   labels in README.
-8. **Embedded files in Docker COPY set.** `include_str!` files
+7. **Collection safety (M2).** Read-only, default-off per device,
+   only the allowlisted show/display command per vendor family —
+   never add a user-supplied command path. Credentials by reference
+   (`env:`/`file:`/`keyfile:`; `vault://` loud-fails until live
+   vault). Host-key pinned/TOFU, mismatch refuses pre-auth, no
+   accept-all. Failure never becomes empty config.
+8. **Backups are secret material (M2).** AES-256-GCM per object,
+   key from env/passphrase only, wrong key loud. Raw config never
+   in API responses, logs, FTS index, or audit; redacted normalized
+   derivatives only, operator+ for content. Retention never prunes
+   pinned/latest.
+9. **Tests before done.** `cargo test` (corpus parity gate +
+   `tests/m2.rs`) + `python3 scripts/e2e.py` +
+   `python3 scripts/e2e_m2.py` both modes before calling anything
+   complete. Honest verified/simulated labels in README. Real-device
+   claims need lab packet capture first.
+10. **Embedded files in Docker COPY set.** `include_str!` files
    (data/capability-matrix.json) must be in every Dockerfile COPY.
-9. **Hooks.** `python3 scripts/hooks/check.py --staged` before
+11. **Hooks.** `python3 scripts/hooks/check.py --staged` before
    committing (`git config core.hooksPath scripts/hooks`). Never
    bypass it to land a secret — remove the secret.
 

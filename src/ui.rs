@@ -1,9 +1,9 @@
-//! Embedded GUI (no CDN). M1 screens only; M2-M5 nav shows honest
+//! Embedded GUI (no CDN). M2 screens; M3-M5 nav shows honest
 //! placeholders. GUI is only an API client — every action is /api/*.
 
-pub const INDEX_HTML: &str = r#"<!doctype html>
+pub const INDEX_HTML: &str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ForgeCTM — Configuration Template Management (M1)</title>
+<title>ForgeCTM — Configuration Template Management (M2)</title>
 <style>
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,Segoe UI,Arial,sans-serif;background:#f4f6f9;color:#16202e}
 .app{display:flex;min-height:100vh}.side{width:232px;background:#101b2a;color:#dbe6f3;padding:16px 12px;flex:none}
@@ -39,7 +39,7 @@ label{font-size:12px;font-weight:700;color:#475569}.grid2{display:grid;grid-temp
 </style></head><body>
 <div id="login" class="panel" style="display:none">
   <div class="logo" style="color:#16202e">Forge<span style="color:#ff7a1a">CTM</span></div>
-  <p class="muted">M1 — templates + render. Sign in (API auth required; open ≠ unauthenticated).</p>
+  <p class="muted">M2 — templates, collection, backup, drift. Sign in (API auth required; open ≠ unauthenticated).</p>
   <label>Username</label><input id="lu" value="admin">
   <label>Password</label><input id="lp" type="password">
   <button class="btn" onclick="login()">Sign in</button> <span id="lerr" class="muted"></span>
@@ -48,7 +48,7 @@ label{font-size:12px;font-weight:700;color:#475569}.grid2{display:grid;grid-temp
 <div class="app" id="app" style="display:none">
 <aside class="side">
   <div class="logo">Forge<span>CTM</span></div>
-  <div class="sub">Configuration Template Management<br>M1 · templates + render<br>serve = GUI+API · serve --no-ui = API only</div>
+  <div class="sub">Configuration Template Management<br>M2 · templates · collection · backup · drift<br>serve = GUI+API · serve --no-ui = API only</div>
   <nav class="nav" id="nav"></nav>
   <div class="sub" style="margin-top:16px" id="who"></div>
   <button class="btn2" onclick="logout()">Sign out</button>
@@ -65,8 +65,10 @@ label{font-size:12px;font-weight:700;color:#475569}.grid2{display:grid;grid-temp
   <section class="page" id="p-api"></section>
   <section class="page" id="p-audit"></section>
   <section class="page" id="p-settings"></section>
+  <section class="page" id="p-drift"></section>
+  <section class="page" id="p-backups"></section>
   <section class="page" id="p-placeholder"></section>
-  <p class="muted">ForgeCTM M1 · no device contact · secrets by reference only · UNKNOWN never compliant</p>
+  <p class="muted">ForgeCTM M2 · read-only collection (default-off) · encrypted backups · secrets by reference only · UNKNOWN never PASS/compliant</p>
 </main></div>
 <script>
 let token=localStorage.getItem('fctm_token')||'';
@@ -78,8 +80,8 @@ async function login(){try{const j=await fetch('/api/auth/login',{method:'POST',
  if(!j.token) throw j; token=j.token;localStorage.setItem('fctm_token',token);boot();
  if(j.must_change_password) alert('Default password in use — change it in Settings & Auth.')}catch(e){$('lerr').textContent=e.error||'login failed'}}
 function logout(){token='';localStorage.removeItem('fctm_token');location.reload()}
-const NAV=[['Operations',[['overview','Overview'],['devices','Devices'],['placeholder:Drift:M2','Drift','M2'],['placeholder:Executions:M4','Executions','M4']]],
-['Configuration',[['templates','Templates'],['render','Render Preview'],['variables','Variables'],['placeholder:Backups:M2','Backups','M2'],['placeholder:Push Plans:M4','Push Plans','M4']]],
+const NAV=[['Operations',[['overview','Overview'],['devices','Devices'],['drift','Drift'],['placeholder:Executions:M4','Executions','M4']]],
+['Configuration',[['templates','Templates'],['render','Render Preview'],['variables','Variables'],['backups','Backups'],['placeholder:Push Plans:M4','Push Plans','M4']]],
 ['Assurance',[['capability','Capability Matrix'],['placeholder:Compliance:M3','Compliance','M3']]],
 ['Provisioning',[['placeholder:Day-0 ZTP:M5','Day-0 ZTP','M5']]],
 ['Platform',[['api','API Explorer'],['audit','Audit'],['settings','Settings & Auth']]]];
@@ -87,12 +89,13 @@ let current='overview';
 function buildNav(){$('nav').innerHTML=NAV.map(([g,items])=>`<div class="grp">${g}</div>`+items.map(([p,label,m])=>
  `<button data-p="${p}" class="${p===current?'on':''}" onclick="go('${p}')">${label}${m?`<span class="m">${m}</span>`:''}</button>`).join('')).join('')}
 async function strip(){try{const h=await api('/api/health');
- $('strip').innerHTML=`<span>API <b class="ok">● ok</b></span><span>DB <b>sqlite-wal</b></span><span>Mode <b>${esc(h.mode)}</b></span><span>Templates <b>${h.templates}</b></span><span>Devices <b>${h.devices}</b></span><span>Renders <b>${h.renders}</b></span><span>Collection <b class="unk">not in M1 (M2)</b></span><span>Compliance <b class="unk">UNKNOWN — not in M1 (M3)</b></span>`}catch(e){$('strip').textContent='status unavailable: '+(e.error||e.status)}}
+ const dc=Object.fromEntries((h.drift_latest_by_state||[]).map(r=>[r.state,r.n]));
+ $('strip').innerHTML=`<span>API <b class="ok">● ok</b></span><span>DB <b>sqlite-wal</b></span><span>Mode <b>${esc(h.mode)}</b></span><span>Devices <b>${h.devices}</b></span><span>Collection on <b>${h.collection_enabled_devices}</b></span><span>Backups <b>${h.backups}</b></span><span>Drift <b class="warn">${dc.DRIFT||0}</b></span><span>UNKNOWN <b class="unk">${(dc.UNKNOWN||0)+(dc.STALE||0)+(dc.UNSUPPORTED||0)}</b></span><span>Backup key <b class="${h.backup_key_configured?'ok':'warn'}">${h.backup_key_configured?'configured':'MISSING'}</b></span><span>Compliance <b class="unk">UNKNOWN (M3)</b></span>`}catch(e){$('strip').textContent='status unavailable: '+(e.error||e.status)}}
 async function go(p){current=p;buildNav();document.querySelectorAll('.page').forEach(e=>e.classList.remove('on'));strip();
  if(p.startsWith('placeholder:')){const[,name,m]=p.split(':');$('title').textContent=name;
-  $('subtitle').textContent='Honest placeholder — not implemented in M1.';
+  $('subtitle').textContent='Honest placeholder — not implemented in M2.';
   $('p-placeholder').classList.add('on');
-  $('p-placeholder').innerHTML=`<div class="panel"><h2>${esc(name)} — ${esc(m)}</h2><p>This arrives in milestone ${esc(m)} (owner-gated). M1 does no device contact: no collection, backup, drift, compliance, push, or ZTP. Nothing here is fake data presented as real.</p></div>`;return}
+  $('p-placeholder').innerHTML=`<div class="panel"><h2>${esc(name)} — ${esc(m)}</h2><p>This arrives in milestone ${esc(m)} (owner-gated). M2 does read-only collection, encrypted backup and drift only: no compliance, push, or ZTP yet. Nothing here is fake data presented as real.</p></div>`;return}
  $('p-'+p).classList.add('on');$('title').textContent=p[0].toUpperCase()+p.slice(1);
  try{await PAGES[p]()}catch(e){$('p-'+p).innerHTML=`<div class="panel"><span class="badge b-bad">ERROR ${e.status||''}</span> ${esc(e.error||JSON.stringify(e))}</div>`}}
 const badgeState=s=>({device_verified:'b-ok',generated:'b-sim',partial:'b-warn',unsupported:'b-bad',unknown:'b-unk'}[s]||'b-unk');
@@ -177,8 +180,127 @@ async settings(){$('subtitle').textContent='Auth, tokens, mode.';
  <button class="btn" onclick="changePw()">Change</button> <span id="pwMsg" class="muted"></span></div>
  <div class="panel"><h2>API tokens</h2><table><tr><th>Name</th><th>Created</th><th>Last used</th></tr>
  ${tk.tokens.map(t=>`<tr><td>${esc(t.name)}</td><td>${new Date(t.created*1000).toLocaleString()}</td><td>${t.last_used?new Date(t.last_used*1000).toLocaleString():'never'}</td></tr>`).join('')||'<tr><td colspan=3 class="muted">None</td></tr>'}</table>
+ <label>New token name</label><input id="tkName" value="cli"><button class="btn" onclick="makeToken()">Create token</button><div id="tkOut"></div></div></div>`},
+async overview(){$('subtitle').textContent='Middle layer only — ForgeSoT has the data, RunForge runs the push, ForgeCTM owns templates, backup and drift.';
+ const h=await api('/api/health');const dc=Object.fromEntries((h.drift_latest_by_state||[]).map(r=>[r.state,r.n]));
+ $('p-overview').innerHTML=`<div class="flow"><div class="box"><b>ForgeSoT</b><span>data (import JSON,<br>no live connection yet)</span></div><div class="arr">→</div>
+ <div class="box hot"><b>ForgeCTM M2</b><span>templates · render · read-only<br>collection · encrypted backup · drift</span></div><div class="arr">→</div>
+ <div class="box"><b>RunForge</b><span>approval · push · rollback<br>(M4, not in M2)</span></div><div class="arr">→</div>
+ <div class="box"><b>Devices</b><span>SSH show commands only,<br>default-off per device</span></div></div>
+ ${h.backup_key_configured?'':'<div class="note"><span class="badge b-bad">BACKUP KEY MISSING</span> '+esc(h.backup_key_error||'')+'</div>'}
+ <div class="cards"><div class="card"><div class="n">${h.devices}</div><div class="l">Device records</div></div>
+ <div class="card"><div class="n">${h.collection_enabled_devices}</div><div class="l">Collection enabled (default-off)</div></div>
+ <div class="card"><div class="n">${h.backups}</div><div class="l">Encrypted backups</div></div>
+ <div class="card"><div class="n">${dc.DRIFT||0}</div><div class="l">Devices with drift</div></div>
+ <div class="card"><div class="n">${(dc.UNKNOWN||0)+(dc.STALE||0)+(dc.UNSUPPORTED||0)}</div><div class="l">UNKNOWN / STALE / UNSUPPORTED — never PASS</div></div>
+ <div class="card"><div class="n">UNKNOWN</div><div class="l">Compliance — M3, never shown compliant</div></div></div>
+ <div class="note"><b>M2 scope:</b> read-only SSH collection (allowlisted show command only), AES-256-GCM encrypted content-addressed backups, normalized drift with masked-region UNKNOWN. Parsers are fixture-tested/simulated, not device-verified.</div>`},
+async devices(){$('subtitle').textContent='Collection is default-off per device. Click a device for detail, collection config, backups and drift.';
+ const j=await api('/api/devices');
+ const stBadge=d=>d.collection_enabled?(d.last_collection_status==='ok'?'<span class="badge b-ok">COLLECTED</span>':d.last_collection_status==='failed'?'<span class="badge b-bad">FAILED</span>':'<span class="badge b-warn">ENABLED, NOT COLLECTED</span>'):'<span class="badge b-unk">OFF (default)</span>';
+ $('p-devices').innerHTML=`<div class="panel"><h2>Devices</h2><table><tr><th>Name</th><th>Site</th><th>Role</th><th>Vendor / OS</th><th>Mgmt / SSH</th><th>Collection</th><th>Last collected</th></tr>
+ ${j.devices.map(d=>`<tr><td><a href="#" onclick="deviceDetail(${d.id});return false"><b>${esc(d.name)}</b></a></td><td>${esc(d.site)}</td><td>${esc(d.role)}</td><td>${esc(d.vendor)} ${esc(d.os_family)}</td><td>${esc(d.ssh_host||d.mgmt_ip)}:${d.ssh_port}</td><td>${stBadge(d)}</td><td>${d.last_collection_at?new Date(d.last_collection_at*1000).toLocaleString():'never'}</td></tr>`).join('')||'<tr><td colspan=7 class="muted">No devices yet — add one below or import ForgeSoT JSON via API.</td></tr>'}</table>
+ <div id="devDetail"></div></div>
+ <div class="panel"><h2>Add / update device</h2><div class="grid2"><div>
+ <label>Name</label><input id="dName"><label>Site</label><input id="dSite"><label>Country</label><input id="dCountry"><label>Role</label><input id="dRole"></div><div>
+ <label>Vendor</label><input id="dVendor" placeholder="Arista"><label>OS family</label><input id="dOs" placeholder="EOS"><label>Mgmt IP</label><input id="dIp"><label>Tags (comma)</label><input id="dTags"></div></div>
+ <button class="btn" onclick="addDevice()">Save device</button></div>`},
+async drift(){$('subtitle').textContent='Intended (render) vs actual (latest backup), normalized. Masked regions = UNKNOWN, never PASS.';
+ const j=await api('/api/drift');
+ const badge=s=>({PASS:'b-ok',DRIFT:'b-warn',UNKNOWN:'b-unk',STALE:'b-warn',UNSUPPORTED:'b-bad'}[s]||'b-unk');
+ $('p-drift').innerHTML=`<div class="panel"><h2>Drift — latest per device</h2>
+ <table><tr><th>Device</th><th>Vendor</th><th>Collection</th><th>State</th><th>Reason</th><th></th></tr>
+ ${j.drift.map(d=>`<tr><td><b>${esc(d.device)}</b></td><td>${esc(d.vendor)} ${esc(d.os_family)}</td>
+ <td>${d.collection_enabled?esc(d.collection_status):'<span class="badge b-unk">OFF</span>'}</td>
+ <td><span class="badge ${badge(d.state)}">${esc(d.state)}</span></td><td class="muted">${esc(d.reason)}</td>
+ <td><button class="btn2" onclick="computeDrift(${d.device_id})">Compute</button></td></tr>`).join('')||'<tr><td colspan=6 class="muted">No devices.</td></tr>'}</table>
+ <div id="driftOut"></div></div>`},
+async backups(){$('subtitle').textContent='AES-256-GCM encrypted, content-addressed. Raw config never returned; redacted normalized only.';
+ const j=await api('/api/backups');
+ $('p-backups').innerHTML=`<div class="panel"><h2>Config search (redacted index only)</h2>
+ <div style="display:flex;gap:8px"><input id="q" placeholder="e.g. ntp server" style="flex:1"><button class="btn" onclick="doSearch()">Search</button></div>
+ <div id="searchOut"></div></div>
+ <div class="panel"><h2>Backups</h2><table><tr><th>Device</th><th>Version</th><th>Collected</th><th>By</th><th>Masked</th><th>Pinned</th><th>Actions</th></tr>
+ ${j.backups.map(b=>`<tr><td><b>${esc(b.device_name)}</b></td><td>v${b.version}</td><td>${new Date(b.created*1000).toLocaleString()}</td><td>${esc(b.collected_by)}</td><td>${b.masked_regions}</td><td>${b.pinned?'📌':'—'}</td>
+ <td><button class="btn2" onclick="viewBackup(${b.id})">View redacted</button> <button class="btn2" onclick="diffBackup(${b.id})">Diff vs prev</button> <button class="btn2" onclick="verifyBackup(${b.id})">Verify restore</button></td></tr>`).join('')||'<tr><td colspan=7 class="muted">No backups yet — enable collection on a device and collect.</td></tr>'}</table>
+ <div id="backupOut"></div></div>`},
+async settings(){$('subtitle').textContent='Auth, tokens, collection/backup settings.';
+ const me=await api('/api/auth/me');const tk=await api('/api/tokens');const cfg=await api('/api/settings');
+ $('p-settings').innerHTML=`<div class="panel"><h2>Signed in</h2><p><b>${esc(me.username)}</b> · role ${esc(me.role)} · via ${esc(me.via)}</p>
+ <p class="muted">Modes: <code>forgectm serve</code> GUI+API · <code>forgectm serve --no-ui</code> API only (UI 404). Loopback bind by default; auth on every API route.</p></div>
+ <div class="panel"><h2>Collection &amp; backup</h2>
+ <p>Backup key: ${cfg.backup_key.configured?'<span class="badge b-ok">CONFIGURED</span>':'<span class="badge b-bad">MISSING</span> '+esc(cfg.backup_key.error||'')}</p>
+ <p class="muted">${esc(cfg.collection)}<br>${esc(cfg.ssh_transport)}<br>
+ Key via <code>FORGECTM_BACKUP_KEY</code> (64 hex) or <code>FORGECTM_BACKUP_PASSPHRASE</code> at startup. Losing it = backups unrecoverable.</p>
+ <div class="grid2"><div><label>Staleness TTL (secs)</label><input id="sTtl" type="number" value="${cfg.staleness_ttl_secs}">
+ <label>Retention keep newest N</label><input id="sKeepN" type="number" value="${cfg.retention_keep_n}"></div>
+ <div><label>Retention keep days (0=forever)</label><input id="sKeepDays" type="number" value="${cfg.retention_keep_days}"></div></div>
+ <button class="btn" onclick="saveSettings()">Save (admin)</button> <span id="sMsg" class="muted"></span></div>
+ <div class="grid2"><div class="panel"><h2>Change password</h2>
+ <label>Current</label><input id="pwOld" type="password"><label>New (≥8)</label><input id="pwNew" type="password">
+ <button class="btn" onclick="changePw()">Change</button> <span id="pwMsg" class="muted"></span></div>
+ <div class="panel"><h2>API tokens</h2><table><tr><th>Name</th><th>Created</th><th>Last used</th></tr>
+ ${tk.tokens.map(t=>`<tr><td>${esc(t.name)}</td><td>${new Date(t.created*1000).toLocaleString()}</td><td>${t.last_used?new Date(t.last_used*1000).toLocaleString():'never'}</td></tr>`).join('')||'<tr><td colspan=3 class="muted">None</td></tr>'}</table>
  <label>New token name</label><input id="tkName" value="cli"><button class="btn" onclick="makeToken()">Create token</button><div id="tkOut"></div></div></div>`}
+
 };
+
+const stateBadge=s=>({PASS:'b-ok',DRIFT:'b-warn',UNKNOWN:'b-unk',STALE:'b-warn',UNSUPPORTED:'b-bad'}[s]||'b-unk');
+async function deviceDetail(id){try{const d=await api('/api/devices/'+id);const c=d.collection;
+ const bk=await api('/api/backups?device_id='+id);
+ $('devDetail').innerHTML=`<div class="note"><h2>${esc(d.name)} — ${esc(d.vendor)} ${esc(d.os_family)} · ${esc(d.site)} · role ${esc(d.role)}</h2>
+ <p>Collection: <b>${c.enabled?'ENABLED':'OFF (default)'}</b> · command <code>${esc(c.command||'UNSUPPORTED vendor')}</code> · parser <span class="badge b-sim">${esc(c.parser_label)}</span><br>
+ Last: ${esc(c.last_status)} ${c.last_at?new Date(c.last_at*1000).toLocaleString():''} ${c.last_error?'<br><span class="badge b-bad">'+esc(c.last_error)+'</span>':''}<br>
+ Latest backup: ${d.latest_backup?('v'+d.latest_backup.version+' · '+new Date(d.latest_backup.created*1000).toLocaleString()):'none'} ·
+ Drift: ${d.latest_drift?('<span class="badge '+stateBadge(d.latest_drift.state)+'">'+esc(d.latest_drift.state)+'</span> '+esc(d.latest_drift.reason)):'<span class="badge b-unk">UNKNOWN</span> not computed'}</p>
+ <div class="grid2"><div>
+ <label><input type="checkbox" id="cEnabled" ${c.enabled?'checked':''} style="width:auto"> Collection enabled</label>
+ <label>SSH host (blank = mgmt IP)</label><input id="cHost" value="${esc(d.ssh_host||'')}">
+ <label>SSH port</label><input id="cPort" type="number" value="${d.ssh_port}">
+ <label>SSH username (read-only account)</label><input id="cUser" value="${esc(d.ssh_username||'')}">
+ <label>Credential ref — env:NAME / file:/path / keyfile:/path (never plaintext)</label><input id="cCred" value="${esc(d.credential_ref||'')}" placeholder="env:DEVICE_PW"></div><div>
+ <label>Host-key policy</label><select id="cPolicy"><option ${d.host_key_policy==='tofu'?'selected':''}>tofu</option><option ${d.host_key_policy==='pinned'?'selected':''}>pinned</option></select>
+ <label>Host-key fingerprint (SHA256:…)</label><input id="cFp" value="${esc(d.host_key_fingerprint||'')}">
+ <label>Interval secs (0=manual, ≥10 scheduled)</label><input id="cInterval" type="number" value="${d.collection_interval_secs}">
+ <label>Timeout secs</label><input id="cTimeout" type="number" value="${d.collection_timeout_secs}"></div></div>
+ <button class="btn" onclick="saveCollection(${d.id})">Save collection config</button>
+ <button class="btn2" onclick="collectNow(${d.id})">Collect now</button>
+ <button class="btn2" onclick="computeDrift(${d.id},true)">Compute drift</button>
+ <span id="cMsg" class="muted"></span><div id="cOut"></div>
+ <h3>Backup history</h3><table><tr><th>Version</th><th>Collected</th><th>By</th><th>Hash</th></tr>
+ ${bk.backups.map(b=>`<tr><td>v${b.version}</td><td>${new Date(b.created*1000).toLocaleString()}</td><td>${esc(b.collected_by)}</td><td><code>${esc(b.blob_hash.slice(0,16))}…</code></td></tr>`).join('')||'<tr><td colspan=4 class="muted">No backups.</td></tr>'}</table></div>`;
+ $('devDetail').scrollIntoView({behavior:'smooth'})}catch(e){alert(e.error||JSON.stringify(e))}}
+async function saveCollection(id){try{await api('/api/devices/'+id+'/collection','PUT',{
+ enabled:$('cEnabled').checked,ssh_host:$('cHost').value,ssh_port:+$('cPort').value,
+ ssh_username:$('cUser').value,credential_ref:$('cCred').value,host_key_policy:$('cPolicy').value,
+ host_key_fingerprint:$('cFp').value,interval_secs:+$('cInterval').value,timeout_secs:+$('cTimeout').value});
+ $('cMsg').textContent='saved ✓';strip()}catch(e){$('cMsg').textContent=e.error||JSON.stringify(e)}}
+async function collectNow(id){$('cMsg').textContent='collecting (read-only SSH)…';
+ try{const j=await api('/api/devices/'+id+'/collect','POST',{});
+ $('cOut').innerHTML=`<div class="note"><span class="badge b-ok">COLLECTED</span> backup v${j.version}${j.unchanged?' (unchanged, no new version)':''} · masked regions ${j.masked_regions} · host key ${esc(j.host_key_fingerprint)}${j.host_key_newly_pinned?' (newly pinned, TOFU)':''}</div>`;strip()}
+ catch(e){$('cOut').innerHTML=`<div class="note"><span class="badge b-bad">${esc(e.kind||'FAILED')}</span> ${esc(e.error||'')} — previous backup untouched.</div>`}}
+async function computeDrift(id,inline){try{const j=await api('/api/drift','POST',{device_id:id});
+ const html=`<div class="note"><span class="badge ${stateBadge(j.state)}">${esc(j.state)}</span> ${esc(j.reason)}
+ <br>added ${j.added} · removed ${j.removed} · masked ${j.masked_regions} · parser ${esc(j.parser_label)}
+ <pre>${esc(JSON.stringify(j.detail,null,2))}</pre></div>`;
+ if(inline&&$('cOut'))$('cOut').innerHTML=html; else if($('driftOut'))$('driftOut').innerHTML=html; strip()}
+ catch(e){alert(e.error||JSON.stringify(e))}}
+async function viewBackup(id){try{const j=await api('/api/backups/'+id);
+ $('backupOut').innerHTML=`<h3>${esc(j.backup.device_name)} v${j.backup.version} — redacted normalized (masked ${j.masked_regions})</h3><pre>${esc(j.redacted_normalized_text)}</pre>`}
+ catch(e){$('backupOut').innerHTML=`<div class="note"><span class="badge b-bad">${e.status||''}</span> ${esc(e.error||'')}</div>`}}
+async function diffBackup(id){try{const j=await api('/api/backups/'+id+'/diff');
+ $('backupOut').innerHTML=`<h3>Diff v${j.from_version} → v${j.to_version} (+${j.diff.added} / −${j.diff.removed}, non-diffable ${j.diff.non_diffable_lines})</h3><pre>${esc(JSON.stringify(j.diff.sections,null,2))}</pre>`}
+ catch(e){$('backupOut').innerHTML=`<div class="note"><span class="badge b-bad">${e.status||''}</span> ${esc(e.error||'')}</div>`}}
+async function verifyBackup(id){try{const j=await api('/api/backups/'+id+'/verify-restore','POST',{});
+ $('backupOut').innerHTML=`<div class="note">Exists: yes · Restore-ready: <span class="badge ${j.restore_ready?'b-ok':'b-bad'}">${j.restore_ready?'YES':'NO'}</span> ${esc(j.detail)}</div>`}
+ catch(e){alert(e.error||JSON.stringify(e))}}
+async function doSearch(){try{const j=await api('/api/search?q='+encodeURIComponent($('q').value));
+ $('searchOut').innerHTML=j.results.length?`<table><tr><th>Device</th><th>Backup</th><th>Snippet (redacted)</th></tr>
+ ${j.results.map(r=>`<tr><td><b>${esc(r.device_name)}</b></td><td>#${r.backup_id}</td><td><code>${esc(r.snippet)}</code></td></tr>`).join('')}</table>`
+ :'<p class="muted">No matches in redacted index.</p>'}catch(e){alert(e.error||JSON.stringify(e))}}
+async function saveSettings(){try{await api('/api/settings','PUT',{staleness_ttl_secs:+$('sTtl').value,retention_keep_n:+$('sKeepN').value,retention_keep_days:+$('sKeepDays').value});
+ $('sMsg').textContent='saved ✓'}catch(e){$('sMsg').textContent=e.error||'failed (admin only)'}}
+
 async function addDevice(){try{await api('/api/devices','POST',{name:$('dName').value,site:$('dSite').value,country:$('dCountry').value,role:$('dRole').value,vendor:$('dVendor').value,os_family:$('dOs').value,mgmt_ip:$('dIp').value,tags:$('dTags').value.split(',').map(s=>s.trim()).filter(Boolean)});go('devices')}catch(e){alert(e.error||JSON.stringify(e))}}
 async function createTpl(){try{await api('/api/templates','POST',{name:$('tName').value,vendor:$('tVendor').value,os_family:$('tOs').value,selector:JSON.parse($('tSel').value||'{}'),features:$('tFeat').value.split(',').map(s=>s.trim()).filter(Boolean),body:$('tBody').value});go('templates')}catch(e){$('tMsg').textContent=(e.error||'')+' '+JSON.stringify(e.issues||'')}}
 async function validateTpl(id){try{const j=await api(`/api/templates/${id}/validate`,'POST',{});
@@ -200,4 +322,4 @@ async function boot(){if(!token){$('login').style.display='';return}
  $('who').textContent=me.username+' · '+me.role;buildNav();go('overview')}
  catch(e){token='';localStorage.removeItem('fctm_token');$('login').style.display=''}}
 boot();
-</script></body></html>"#;
+</script></body></html>"##;

@@ -1,9 +1,9 @@
 [package]
 name = "forgectm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "ForgeCTM - Configuration Template Management (middle layer: templates, intended config, drift/compliance; M1 templates+render)"
+description = "ForgeCTM - Configuration Template Management (middle layer: templates, intended config, backup, drift; M2 read-only collection + encrypted backup + drift)"
 
 [dependencies]
 axum = "0.7"
@@ -16,6 +16,10 @@ argon2 = "0.5"
 sha2 = "0.10"
 hex = "0.4"
 rand = "0.8"
+aes-gcm = "0.10"
+# Pure-Rust SSH client+server (fake-device fixture). ring crypto backend,
+# no aws-lc, no compression: smaller binary, lab devices speak modern kex.
+russh = { version = "0.54", default-features = false, features = ["ring", "rsa"] }
 
 [profile.release]
 opt-level = 2

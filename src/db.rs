@@ -66,9 +66,67 @@ pub fn open(data_dir: &Path) -> Db {
          CREATE TABLE IF NOT EXISTS audit(
            id INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL,
            target TEXT NOT NULL, detail_json TEXT NOT NULL DEFAULT '{}',
-           created INTEGER NOT NULL);",
+           created INTEGER NOT NULL);
+         -- M2: collection + encrypted backup + drift
+         CREATE TABLE IF NOT EXISTS settings(
+           key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS backup_blobs(
+           hash TEXT PRIMARY KEY, nonce BLOB NOT NULL, ciphertext BLOB NOT NULL,
+           size INTEGER NOT NULL, created INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS backups(
+           id INTEGER PRIMARY KEY, device_id INTEGER NOT NULL,
+           blob_hash TEXT NOT NULL, version INTEGER NOT NULL,
+           command TEXT NOT NULL, collected_by TEXT NOT NULL,
+           normalized_hash TEXT NOT NULL DEFAULT '',
+           masked_regions INTEGER NOT NULL DEFAULT 0,
+           pinned INTEGER NOT NULL DEFAULT 0,
+           created INTEGER NOT NULL, UNIQUE(device_id, version));
+         CREATE TABLE IF NOT EXISTS collections(
+           id INTEGER PRIMARY KEY, device_id INTEGER NOT NULL,
+           actor TEXT NOT NULL, trigger TEXT NOT NULL, command TEXT NOT NULL,
+           status TEXT NOT NULL, error_kind TEXT NOT NULL DEFAULT '',
+           error TEXT NOT NULL DEFAULT '', backup_id INTEGER,
+           started INTEGER NOT NULL, finished INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS drift_results(
+           id INTEGER PRIMARY KEY, device_id INTEGER NOT NULL,
+           backup_id INTEGER, render_id INTEGER, template_id INTEGER,
+           state TEXT NOT NULL, reason TEXT NOT NULL,
+           masked_regions INTEGER NOT NULL DEFAULT 0,
+           added INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0,
+           detail_json TEXT NOT NULL DEFAULT '{}',
+           computed_by TEXT NOT NULL, computed INTEGER NOT NULL);
+         CREATE VIRTUAL TABLE IF NOT EXISTS config_search USING fts5(
+           device_name, backup_id UNINDEXED, redacted_text);",
     )
     .expect("init schema");
+    // M2 device columns (migration for M1 databases; collection default-OFF)
+    let existing: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(devices)").unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect()
+    };
+    for (col, ddl) in [
+        ("ssh_host", "TEXT NOT NULL DEFAULT ''"),
+        ("ssh_port", "INTEGER NOT NULL DEFAULT 22"),
+        ("ssh_username", "TEXT NOT NULL DEFAULT ''"),
+        ("credential_ref", "TEXT NOT NULL DEFAULT ''"),
+        ("collection_enabled", "INTEGER NOT NULL DEFAULT 0"),
+        ("collection_interval_secs", "INTEGER NOT NULL DEFAULT 0"),
+        ("collection_timeout_secs", "INTEGER NOT NULL DEFAULT 30"),
+        ("host_key_policy", "TEXT NOT NULL DEFAULT 'tofu'"),
+        ("host_key_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+        ("last_collection_at", "INTEGER"),
+        ("last_collection_status", "TEXT NOT NULL DEFAULT 'never'"),
+        ("last_collection_error", "TEXT NOT NULL DEFAULT ''"),
+        ("next_collection_at", "INTEGER"),
+    ] {
+        if !existing.iter().any(|c| c == col) {
+            conn.execute(&format!("ALTER TABLE devices ADD COLUMN {col} {ddl}"), [])
+                .expect("migrate devices");
+        }
+    }
     Db(Mutex::new(conn))
 }
 
@@ -76,6 +134,23 @@ pub fn audit(conn: &Connection, actor: &str, action: &str, target: &str, detail:
     let _ = conn.execute(
         "INSERT INTO audit(actor,action,target,detail_json,created) VALUES(?1,?2,?3,?4,?5)",
         rusqlite::params![actor, action, target, detail.to_string(), now()],
+    );
+}
+
+pub fn get_setting(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key=?1",
+        rusqlite::params![key],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+pub fn set_setting(conn: &Connection, key: &str, value: &str) {
+    let _ = conn.execute(
+        "INSERT INTO settings(key,value) VALUES(?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=?2",
+        rusqlite::params![key, value],
     );
 }
 
