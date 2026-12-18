@@ -1,0 +1,22 @@
+[package]
+name = "forgectm"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "ForgeCTM - Configuration Template Management (middle layer: templates, intended config, drift/compliance; M1 templates+render)"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+minijinja = "2"
+argon2 = "0.5"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+
+[profile.release]
+opt-level = 2
+strip = true

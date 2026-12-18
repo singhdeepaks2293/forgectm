@@ -1,0 +1,54 @@
+# AGENTS.md — ForgeCTM
+
+Project rules for anyone (human or agent) working in this repo.
+Plan of record: ForgeCTM plan v2 (3/3 agreed Muse+Qwen+ChatGPT);
+POC approved as final UI direction. Milestones are owner-gated.
+
+## What this is
+- Single Rust binary `forgectm`: `serve` (GUI+API), `serve --no-ui`
+  (API only), `admin create-user`, `version`. SQLite (WAL), loopback
+  bind default `127.0.0.1:8640`, data `./forgectm-data`.
+- Middle layer only: ForgeSoT = data, RunForge = execution,
+  ForgeCTM = templates/intended config/backup/drift/compliance/ZTP.
+  No new SoT, no second runner, no direct SSH push ever.
+- M1 = templates + layered variables + render preview + diff.
+  No device contact in M1. M2 collection/backup/drift, M3
+  compliance/remediation, M4 push via RunForge, M5 ZTP — do not
+  start a milestone early.
+
+## Hard rules
+1. **API-first, with/without GUI.** Every GUI capability exists in
+   `/api/...` first (OpenAPI at `/api/openapi.json`); `--no-ui` must
+   never lose functionality. Auth on every API route except login —
+   open ≠ unauthenticated. Actor identity in audit.
+2. **Secrets by reference only.** `secret("vault://…", version=N)` /
+   `{"$secret_ref":…,"version":N}`. Plaintext secret keys/values
+   rejected actively. Stored intended config = redacted render +
+   refs. Resolved secrets never in DB/logs/diffs/exports/audit.
+3. **Loud failure.** Unsupported syntax/filter/feature/vendor,
+   missing variables, malformed/unversioned secret refs refuse with
+   structured issues. Never silent misrender or downgrade.
+4. **UNKNOWN never compliant.** Unverified parser / unsupported /
+   stale / masked region = UNKNOWN. Capability labels preserved
+   from intent-to-config migration; `generated` ≠ device-verified;
+   never promote a label without the evidence that earns it.
+5. **One capability matrix.** `data/capability-matrix.json` is the
+   single authoritative versioned source (migrated, provenance in
+   file). No second matrix or secrets scheme.
+6. **Single writer.** One server process per data dir (SQLite WAL,
+   busy_timeout, short transactions). No multi-writer HA claims.
+7. **Tests before done.** `cargo test` (incl. corpus parity gate in
+   `tests/corpus_parity.rs`) + `python3 scripts/e2e.py` both modes
+   before calling anything complete. Honest verified/simulated
+   labels in README.
+8. **Embedded files in Docker COPY set.** `include_str!` files
+   (data/capability-matrix.json) must be in every Dockerfile COPY.
+9. **Hooks.** `python3 scripts/hooks/check.py --staged` before
+   committing (`git config core.hooksPath scripts/hooks`). Never
+   bypass it to land a secret — remove the secret.
+
+## Conventions
+- Docs are part of the feature: README (simple step-by-step),
+  docs/TEMPLATE-SUBSET.md when rendering semantics change.
+- Prefer explicit failure over silent fallback (auth, secrets,
+  capability, redaction).

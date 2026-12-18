@@ -1,0 +1,8 @@
+/target
+forgectm-data/
+*.db
+*.db-wal
+*.db-shm
+.env
+*.pem
+*.key
