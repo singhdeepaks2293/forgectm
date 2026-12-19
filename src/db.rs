@@ -138,7 +138,56 @@ pub fn open(data_dir: &Path) -> Db {
            items_json TEXT NOT NULL DEFAULT '[]',
            diff_text TEXT NOT NULL DEFAULT '',
            created_by TEXT NOT NULL, created INTEGER NOT NULL,
-           UNIQUE(device_id, version));",
+           UNIQUE(device_id, version));
+         -- M4: push plans via RunForge (hash-pinned, encrypted artifacts)
+         CREATE TABLE IF NOT EXISTS push_plans(
+           id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+           source_type TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'push',
+           state TEXT NOT NULL DEFAULT 'draft', plan_hash TEXT NOT NULL DEFAULT '',
+           wave_size INTEGER NOT NULL DEFAULT 1,
+           abort_threshold_count INTEGER NOT NULL DEFAULT 0,
+           abort_threshold_percent INTEGER NOT NULL DEFAULT 0,
+           auto_rollback INTEGER NOT NULL DEFAULT 0,
+           parent_plan_id INTEGER,
+           simulation_json TEXT NOT NULL DEFAULT '{}',
+           created_by TEXT NOT NULL, approved_by TEXT NOT NULL DEFAULT '',
+           approval_id TEXT NOT NULL DEFAULT '', approved_at INTEGER,
+           simulated_ack INTEGER NOT NULL DEFAULT 0,
+           expires_at INTEGER NOT NULL, created INTEGER NOT NULL,
+           updated INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS push_artifacts(
+           id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL,
+           device_id INTEGER NOT NULL, kind TEXT NOT NULL,
+           hash TEXT NOT NULL, size INTEGER NOT NULL,
+           nonce BLOB NOT NULL, ciphertext BLOB NOT NULL,
+           wrapped_dek_nonce BLOB NOT NULL, wrapped_dek BLOB NOT NULL,
+           secret_material INTEGER NOT NULL DEFAULT 0,
+           expires_at INTEGER NOT NULL, shredded INTEGER NOT NULL DEFAULT 0,
+           created INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS push_plan_targets(
+           id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL,
+           device_id INTEGER NOT NULL, wave INTEGER NOT NULL DEFAULT 1,
+           state TEXT NOT NULL DEFAULT 'pending',
+           artifact_id INTEGER, manifest_json TEXT NOT NULL DEFAULT '{}',
+           manifest_hash TEXT NOT NULL DEFAULT '',
+           pre_backup_id INTEGER, pre_backup_hash TEXT NOT NULL DEFAULT '',
+           intended_hash TEXT NOT NULL DEFAULT '',
+           runforge_execution_id TEXT NOT NULL DEFAULT '',
+           post_backup_id INTEGER, post_check_state TEXT NOT NULL DEFAULT '',
+           error TEXT NOT NULL DEFAULT '',
+           created INTEGER NOT NULL, updated INTEGER NOT NULL,
+           UNIQUE(plan_id, device_id));
+         CREATE TABLE IF NOT EXISTS push_events(
+           id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL,
+           device_id INTEGER, event TEXT NOT NULL, actor TEXT NOT NULL,
+           detail_json TEXT NOT NULL DEFAULT '{}', created INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS executions(
+           id INTEGER PRIMARY KEY, plan_id INTEGER NOT NULL,
+           device_id INTEGER NOT NULL, wave INTEGER NOT NULL DEFAULT 1,
+           runforge_execution_id TEXT NOT NULL DEFAULT '',
+           state TEXT NOT NULL, actor TEXT NOT NULL,
+           detail_json TEXT NOT NULL DEFAULT '{}',
+           started INTEGER NOT NULL, finished INTEGER);",
     )
     .expect("init schema");
     // M2 device columns (migration for M1 databases; collection default-OFF)

@@ -101,3 +101,102 @@ pub fn random_salt() -> Vec<u8> {
     rand::rngs::OsRng.fill_bytes(&mut s);
     s.to_vec()
 }
+
+/// Per-object data key for push artifacts (M4): random DEK encrypts the
+/// artifact, DEK is wrapped by the backup key. Crypto-shred = destroy
+/// wrapped DEK + ciphertext; plaintext is then unrecoverable even with
+/// the backup key.
+pub struct ArtifactCipher {
+    pub nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    pub wrapped_dek_nonce: Vec<u8>,
+    pub wrapped_dek: Vec<u8>,
+}
+
+impl BackupKey {
+    pub fn encrypt_artifact(&self, plaintext: &[u8], aad: &[u8]) -> ArtifactCipher {
+        let mut dek = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut dek);
+        let dek_key = BackupKey(dek);
+        let (nonce, ciphertext) = dek_key.encrypt(plaintext, aad);
+        let (wrapped_dek_nonce, wrapped_dek) = self.encrypt(&dek, b"push-artifact-dek");
+        ArtifactCipher {
+            nonce,
+            ciphertext,
+            wrapped_dek_nonce,
+            wrapped_dek,
+        }
+    }
+
+    pub fn decrypt_artifact(
+        &self,
+        nonce: &[u8],
+        ciphertext: &[u8],
+        wrapped_dek_nonce: &[u8],
+        wrapped_dek: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        if wrapped_dek.is_empty() || ciphertext.is_empty() {
+            return Err("artifact crypto-shredded or expired; key material destroyed".into());
+        }
+        let dek = self.decrypt(wrapped_dek_nonce, wrapped_dek, b"push-artifact-dek")?;
+        if dek.len() != 32 {
+            return Err("wrapped DEK corrupt".into());
+        }
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&dek);
+        BackupKey(k).decrypt(nonce, ciphertext, aad)
+    }
+}
+
+#[cfg(test)]
+mod artifact_tests {
+    use super::*;
+
+    #[test]
+    fn artifact_round_trip_and_shred() {
+        let key = BackupKey::from_hex(&"11".repeat(32)).unwrap();
+        let c = key.encrypt_artifact(b"ntp server 10.0.0.10\n", b"hash123");
+        let pt = key
+            .decrypt_artifact(
+                &c.nonce,
+                &c.ciphertext,
+                &c.wrapped_dek_nonce,
+                &c.wrapped_dek,
+                b"hash123",
+            )
+            .unwrap();
+        assert_eq!(pt, b"ntp server 10.0.0.10\n");
+        // wrong AAD fails
+        assert!(key
+            .decrypt_artifact(
+                &c.nonce,
+                &c.ciphertext,
+                &c.wrapped_dek_nonce,
+                &c.wrapped_dek,
+                b"other"
+            )
+            .is_err());
+        // crypto-shredded: wrapped DEK destroyed
+        assert!(key
+            .decrypt_artifact(
+                &c.nonce,
+                &c.ciphertext,
+                &c.wrapped_dek_nonce,
+                &[],
+                b"hash123"
+            )
+            .is_err());
+        // wrong master key cannot unwrap
+        let other = BackupKey::from_hex(&"22".repeat(32)).unwrap();
+        assert!(other
+            .decrypt_artifact(
+                &c.nonce,
+                &c.ciphertext,
+                &c.wrapped_dek_nonce,
+                &c.wrapped_dek,
+                b"hash123"
+            )
+            .is_err());
+    }
+}

@@ -1,0 +1,342 @@
+{
+  "$defs": {
+    "id": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        }
+      ]
+    },
+    "nullableId": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "nullableSha256": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/sha256"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    }
+  },
+  "$id": "urn:forgectm:push-manifest:1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Manifest ForgeCTM submits to RunForge as inputs.forgectm_manifest for one device push or rollback. Contract: docs/RUNFORGE-HANDOFF.md. manifest_hash is the sha256 hex of the canonical JSON of this object without the manifest_hash field (sorted keys, separators ',' and ':', UTF-8, non-ASCII unescaped). The artifact itself travels separately as inputs.artifact_b64 with inputs.artifact_hash; it is never embedded in the manifest.",
+  "properties": {
+    "approval_id": {
+      "$ref": "#/$defs/id"
+    },
+    "approved_by": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "artifact": {
+      "description": "The artifact bytes travel as inputs.artifact_b64; hash/size pin them. For rollback the artifact is the raw pre-push backup: secret_material and contains_resolved_secrets are both true and the approval must explicitly acknowledge that (see RUNFORGE-HANDOFF.md).",
+      "properties": {
+        "contains_resolved_secrets": {
+          "type": "boolean"
+        },
+        "expires_at": {
+          "description": "Executor must refuse to apply after this time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "hash": {
+          "$ref": "#/$defs/sha256"
+        },
+        "ref": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "secret_material": {
+          "type": "boolean"
+        },
+        "size": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ref",
+        "hash",
+        "size",
+        "expires_at",
+        "secret_material",
+        "contains_resolved_secrets"
+      ],
+      "type": "object"
+    },
+    "execution": {
+      "properties": {
+        "capability_label": {
+          "description": "Capability-matrix label for this vendor/method, preserved honestly (generated/simulated is never device-verified).",
+          "minLength": 1,
+          "type": "string"
+        },
+        "method": {
+          "description": "Vendor apply method the executor must use (e.g. the capability-matrix method for this vendor/os_family).",
+          "minLength": 1,
+          "type": "string"
+        },
+        "simulated_capability_acknowledged": {
+          "description": "True only when the approver explicitly acknowledged a simulated/generated capability label. Executor refuses a simulated capability without it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "method",
+        "capability_label",
+        "simulated_capability_acknowledged"
+      ],
+      "type": "object"
+    },
+    "kind": {
+      "enum": [
+        "push",
+        "rollback"
+      ],
+      "type": "string"
+    },
+    "manifest_hash": {
+      "$ref": "#/$defs/sha256",
+      "description": "sha256 of canonical JSON of the manifest without this field."
+    },
+    "plan_hash": {
+      "$ref": "#/$defs/sha256",
+      "description": "Hash of the approved push plan; also the first half of the RunForge idempotency_key (<plan_hash>:<device_id>)."
+    },
+    "plan_id": {
+      "$ref": "#/$defs/id"
+    },
+    "post_check": {
+      "description": "After a successful run ForgeCTM re-collects the device (read-only) and verifies; a run reporting success is not by itself proof the intended config landed.",
+      "properties": {
+        "collect": {
+          "const": true
+        },
+        "verify": {
+          "enum": [
+            "drift_pass",
+            "compliance_no_fail",
+            "config_hash_equals_backup"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "collect",
+        "verify"
+      ],
+      "type": "object"
+    },
+    "preconditions": {
+      "description": "Pinned pre-push state. Immediately before applying, the executor re-reads the device config and refuses unless its hash equals device_config_hash_must_equal. Nulls mean 'not pinned' and the executor must refuse a push that requires them.",
+      "properties": {
+        "device_config_hash_must_equal": {
+          "$ref": "#/$defs/nullableSha256"
+        },
+        "pre_push_backup_hash": {
+          "$ref": "#/$defs/nullableSha256"
+        },
+        "pre_push_backup_id": {
+          "$ref": "#/$defs/nullableId"
+        }
+      },
+      "required": [
+        "pre_push_backup_id",
+        "pre_push_backup_hash",
+        "device_config_hash_must_equal"
+      ],
+      "type": "object"
+    },
+    "rollback": {
+      "properties": {
+        "backup_hash": {
+          "$ref": "#/$defs/nullableSha256"
+        },
+        "method": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "supported": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "method",
+        "supported",
+        "backup_hash"
+      ],
+      "type": "object"
+    },
+    "schema_version": {
+      "const": "forgectm-push-manifest/1",
+      "type": "string"
+    },
+    "source": {
+      "description": "Where the artifact came from. IDs that do not apply to the source type are null (or omitted).",
+      "properties": {
+        "remediation_plan_id": {
+          "$ref": "#/$defs/nullableId"
+        },
+        "render_id": {
+          "$ref": "#/$defs/nullableId"
+        },
+        "rule_versions": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "integer"
+                ]
+              },
+              "type": "object"
+            },
+            {
+              "items": {
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Compliance rule versions behind a remediation artifact, as a name->version map or a list of {rule, version} entries."
+        },
+        "secret_refs": {
+          "description": "Every secret the artifact needs, by reference only. Version is mandatory (reproducibility); the executor resolves refs executor-side.",
+          "items": {
+            "properties": {
+              "ref": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "version": {
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "ref",
+              "version"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "template_id": {
+          "$ref": "#/$defs/nullableId"
+        },
+        "template_version": {
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ]
+        },
+        "type": {
+          "enum": [
+            "render",
+            "remediation",
+            "rollback"
+          ],
+          "type": "string"
+        },
+        "variable_snapshot": {
+          "additionalProperties": true,
+          "description": "Redacted variable snapshot used for the render. Secret values never appear here; secrets are {\"$secret_ref\": \"vault://...\", \"version\": N} references only.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "type",
+        "secret_refs"
+      ],
+      "type": "object"
+    },
+    "target": {
+      "properties": {
+        "device_id": {
+          "$ref": "#/$defs/id"
+        },
+        "device_name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "mgmt_ip": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "os_family": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "sot_revision": {
+          "description": "Source-of-truth revision the target data was read at, when known.",
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ]
+        },
+        "vendor": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "device_id",
+        "device_name",
+        "vendor",
+        "os_family",
+        "mgmt_ip"
+      ],
+      "type": "object"
+    },
+    "wave": {
+      "description": "Wave index within the plan. ForgeCTM launches waves in order and aborts later waves on failure; the executor only ever sees one device per run.",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema_version",
+    "manifest_hash",
+    "plan_id",
+    "plan_hash",
+    "approval_id",
+    "approved_by",
+    "kind",
+    "wave",
+    "target",
+    "source",
+    "artifact",
+    "preconditions",
+    "execution",
+    "rollback",
+    "post_check"
+  ],
+  "title": "ForgeCTM push manifest (forgectm-push-manifest/1)",
+  "type": "object"
+}

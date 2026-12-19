@@ -4,5 +4,6 @@ pub mod compliance;
 pub mod crypto;
 pub mod db;
 pub mod normalize;
+pub mod push;
 pub mod render;
 pub mod ui;

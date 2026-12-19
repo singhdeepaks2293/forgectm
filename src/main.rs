@@ -1,5 +1,6 @@
-//! ForgeCTM M3 — templates/render, read-only collection, encrypted backup,
-//! drift, compliance + advisory remediation (no push, no ZTP).
+//! ForgeCTM M4 — templates/render, read-only collection, encrypted backup,
+//! drift, compliance, advisory remediation, push plans via RunForge
+//! (never direct SSH push; no ZTP until M5).
 //! Modes: serve (GUI+API) / serve --no-ui (API only) / admin create-user / version.
 //! Auth on every API route; loopback bind by default; API-first.
 
@@ -17,6 +18,7 @@ use forgectm::compliance;
 use forgectm::crypto;
 use forgectm::db::{self, Db};
 use forgectm::normalize;
+use forgectm::push;
 use forgectm::render;
 use forgectm::ui;
 use serde_json::{json, Value};
@@ -373,10 +375,10 @@ async fn create_user(
             "username and password (>=8 chars) required",
         );
     }
-    if !["admin", "operator", "viewer"].contains(&role.as_str()) {
+    if !["admin", "operator", "approver", "viewer"].contains(&role.as_str()) {
         return err(
             StatusCode::BAD_REQUEST,
-            "role must be admin|operator|viewer",
+            "role must be admin|operator|approver|viewer",
         );
     }
     let conn = st.db.0.lock().unwrap();
@@ -1504,6 +1506,24 @@ async fn collect_device_inner(
         let Some(d) = device_row(&conn, device_id) else {
             return (StatusCode::NOT_FOUND, json!({"error": "device not found"}));
         };
+        if !["pre-push-verify", "post-check"].contains(&trigger) {
+            let active: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM push_plan_targets WHERE device_id=?1
+                 AND state IN ('submitted','executing','verifying')",
+                    rusqlite::params![device_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if active > 0 {
+                return (
+                    StatusCode::CONFLICT,
+                    json!({
+                    "error": "collection suspended during push window for this device (post-check excepted)",
+                    "kind": "push_window"}),
+                );
+            }
+        }
         if d["collection_enabled"].as_i64().unwrap_or(0) != 1 {
             return (
                 StatusCode::CONFLICT,
@@ -3137,6 +3157,1624 @@ fn compliance_counts(conn: &rusqlite::Connection) -> Value {
     Value::Object(counts)
 }
 
+// ---------- M4: push plans via RunForge (never direct SSH push) ----------
+
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn push_event(
+    conn: &rusqlite::Connection,
+    plan_id: i64,
+    device_id: Option<i64>,
+    event: &str,
+    actor: &str,
+    detail: &Value,
+) {
+    let _ = conn.execute(
+        "INSERT INTO push_events(plan_id,device_id,event,actor,detail_json,created) VALUES(?1,?2,?3,?4,?5,?6)",
+        rusqlite::params![plan_id, device_id, event, actor, detail.to_string(), db::now()],
+    );
+    db::audit(
+        conn,
+        actor,
+        &format!("push_plan.{event}"),
+        &format!("push_plan:{plan_id}"),
+        detail,
+    );
+}
+
+fn push_plan_row(conn: &rusqlite::Connection, id: i64) -> Option<Value> {
+    db::rows_to_json(conn, "SELECT * FROM push_plans WHERE id=?1", &[&id])
+        .into_iter()
+        .next()
+}
+
+fn push_targets(conn: &rusqlite::Connection, plan_id: i64) -> Vec<Value> {
+    db::rows_to_json(
+        conn,
+        "SELECT t.*, d.name AS device_name, d.vendor, d.os_family, d.mgmt_ip, d.site, d.role
+         FROM push_plan_targets t JOIN devices d ON d.id=t.device_id
+         WHERE t.plan_id=?1 ORDER BY t.wave, d.name",
+        &[&plan_id],
+    )
+}
+
+fn push_plan_detail(conn: &rusqlite::Connection, id: i64) -> Option<Value> {
+    let mut p = push_plan_row(conn, id)?;
+    let targets: Vec<Value> = push_targets(conn, id)
+        .into_iter()
+        .map(|t| {
+            let m = &t["manifest"];
+            json!({
+                "id": t["id"], "device_id": t["device_id"], "device_name": t["device_name"],
+                "vendor": t["vendor"], "os_family": t["os_family"], "wave": t["wave"],
+                "state": t["state"], "artifact_id": t["artifact_id"],
+                "artifact_hash": m["artifact"]["hash"], "manifest_hash": t["manifest_hash"],
+                "pre_push_backup_id": t["pre_backup_id"],
+                "pre_push_backup_hash": t["pre_backup_hash"],
+                "intended_hash": t["intended_hash"],
+                "rollback_method": m["rollback"]["method"],
+                "rollback_supported": m["rollback"]["supported"],
+                "capability_label": m["execution"]["capability_label"],
+                "execution_method": m["execution"]["method"],
+                "runforge_execution_id": t["runforge_execution_id"],
+                "post_backup_id": t["post_backup_id"],
+                "post_check_state": t["post_check_state"], "error": t["error"],
+            })
+        })
+        .collect();
+    p["targets"] = json!(targets);
+    p["events"] = json!(db::rows_to_json(
+        conn,
+        "SELECT e.*, d.name AS device_name FROM push_events e
+         LEFT JOIN devices d ON d.id=e.device_id WHERE e.plan_id=?1 ORDER BY e.id",
+        &[&id],
+    ));
+    p["simulated_capability_ack_required"] = json!(true);
+    p["capability_label"] = json!(push::CAPABILITY_LABEL);
+    p["approval_execution_verified_note"] =
+        json!("approval != execution != verified; completed only after post-check collection");
+    Some(p)
+}
+
+/// Crypto-shred expired artifacts; expire plans whose artifacts died
+/// before execution finished. Returns plans expired by this sweep.
+fn sweep_expired_artifacts(conn: &rusqlite::Connection, actor: &str) -> i64 {
+    let now = db::now();
+    let rows = db::rows_to_json(
+        conn,
+        "SELECT id, plan_id FROM push_artifacts WHERE shredded=0 AND expires_at<=?1",
+        &[&now],
+    );
+    let mut plans = HashSet::new();
+    for r in &rows {
+        let _ = conn.execute(
+            "UPDATE push_artifacts SET shredded=1, ciphertext=X'', wrapped_dek=X'', nonce=X'', wrapped_dek_nonce=X'' WHERE id=?1",
+            rusqlite::params![r["id"].as_i64().unwrap_or(0)],
+        );
+        plans.insert(r["plan_id"].as_i64().unwrap_or(0));
+    }
+    let mut expired = 0;
+    for pid in plans {
+        if let Some(p) = push_plan_row(conn, pid) {
+            let state = s(&p, "state");
+            if ["draft", "simulation", "awaiting_approval", "approved"].contains(&state.as_str()) {
+                let _ = conn.execute(
+                    "UPDATE push_plans SET state='expired', updated=?1 WHERE id=?2",
+                    rusqlite::params![now, pid],
+                );
+                let _ = conn.execute(
+                    "UPDATE push_plan_targets SET state='expired', updated=?1 WHERE plan_id=?2 AND state IN ('pending','approved')",
+                    rusqlite::params![now, pid],
+                );
+                push_event(
+                    conn,
+                    pid,
+                    None,
+                    "expired",
+                    actor,
+                    &json!({"reason": "artifact TTL expired before execution; crypto-shredded; re-approval requires a new plan"}),
+                );
+                expired += 1;
+            }
+        }
+    }
+    expired
+}
+
+fn transition_plan(
+    conn: &rusqlite::Connection,
+    plan_id: i64,
+    to: &str,
+    actor: &str,
+    detail: &Value,
+) -> Result<(), Response> {
+    let p = push_plan_row(conn, plan_id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "push plan not found"))?;
+    let from = s(&p, "state");
+    if from != to && !push::can_transition(&from, to) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            &format!("illegal lifecycle transition {from} -> {to}"),
+        ));
+    }
+    let _ = conn.execute(
+        "UPDATE push_plans SET state=?1, updated=?2 WHERE id=?3",
+        rusqlite::params![to, db::now(), plan_id],
+    );
+    push_event(conn, plan_id, None, to, actor, detail);
+    Ok(())
+}
+
+fn runforge_config(conn: &rusqlite::Connection) -> Value {
+    let get = |key: &str, env: &str| {
+        std::env::var(env)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| db::get_setting(conn, key))
+            .unwrap_or_default()
+    };
+    let base_url = get("runforge_base_url", "FORGECTM_RUNFORGE_URL");
+    let project_id = get("runforge_project_id", "FORGECTM_RUNFORGE_PROJECT_ID");
+    let template_id = get("runforge_template_id", "FORGECTM_RUNFORGE_TEMPLATE_ID");
+    let token_ref = get("runforge_token_ref", "FORGECTM_RUNFORGE_TOKEN_REF");
+    json!({
+        "base_url": base_url, "project_id": project_id, "template_id": template_id,
+        "token_ref": token_ref,
+        "configured": !base_url.is_empty() && !project_id.is_empty() && !template_id.is_empty(),
+        "routes_used": ["POST /api/projects/{pid}/templates/{tid}/run", "GET /api/runs/{id}"],
+        "auth": "Bearer token resolved from token_ref (env:NAME / file:/path), never stored",
+        "tested": "simulated_fixture_tested against scripts/fake_runforge.py; NOT tested against a real RunForge yet",
+    })
+}
+
+fn resolve_token_ref(token_ref: &str) -> Result<String, String> {
+    if token_ref.is_empty() {
+        return Ok(String::new());
+    }
+    if let Some(name) = token_ref.strip_prefix("env:") {
+        std::env::var(name).map_err(|_| format!("runforge token env var {name} not set"))
+    } else if let Some(path) = token_ref.strip_prefix("file:") {
+        std::fs::read_to_string(path)
+            .map(|t| t.trim().to_string())
+            .map_err(|e| format!("cannot read runforge token file: {e}"))
+    } else {
+        Err("runforge_token_ref must be env:NAME or file:/path (never a plaintext token)".into())
+    }
+}
+
+/// Minimal HTTP/1.1 JSON client for RunForge (http only; https is a
+/// loud unsupported — terminate TLS at a local proxy, documented).
+async fn runforge_http(
+    cfg: &Value,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<(u16, Value), String> {
+    let base = cfg["base_url"].as_str().unwrap_or("").trim_end_matches('/');
+    let rest = base.strip_prefix("http://").ok_or_else(|| {
+        "runforge_base_url must be http:// in M4 (https client not built; \
+             use a TLS-terminating local proxy) — loud failure, no silent downgrade"
+            .to_string()
+    })?;
+    let (hostport, _base_path) = match rest.split_once('/') {
+        Some((h, p)) => (h.to_string(), format!("/{p}")),
+        None => (rest.to_string(), String::new()),
+    };
+    let token = resolve_token_ref(cfg["token_ref"].as_str().unwrap_or(""))?;
+    let payload = body.map(|b| b.to_string()).unwrap_or_default();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        payload.len()
+    );
+    if !token.is_empty() {
+        req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(&payload);
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::net::TcpStream::connect(&hostport),
+    )
+    .await
+    .map_err(|_| format!("runforge connect timeout to {hostport}"))?
+    .map_err(|e| format!("runforge unreachable at {hostport}: {e}"))?;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = stream;
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("runforge write failed: {e}"))?;
+    let mut raw = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        stream.read_to_end(&mut raw),
+    )
+    .await
+    .map_err(|_| "runforge read timeout".to_string())?
+    .map_err(|e| format!("runforge read failed: {e}"))?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, body_text) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "runforge response malformed (no header terminator)".to_string())?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let decoded = if head.to_lowercase().contains("transfer-encoding: chunked") {
+        let mut out = String::new();
+        let mut rest = body_text;
+        loop {
+            let Some((size_line, after)) = rest.split_once("\r\n") else {
+                break;
+            };
+            let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else {
+                break;
+            };
+            if size == 0 || after.len() < size {
+                break;
+            }
+            out.push_str(&after[..size]);
+            rest = &after[size..];
+            rest = rest.strip_prefix("\r\n").unwrap_or(rest);
+        }
+        out
+    } else {
+        body_text.to_string()
+    };
+    let parsed: Value = serde_json::from_str(&decoded)
+        .unwrap_or_else(|_| json!({"raw": render::redact_config(&decoded)}));
+    Ok((status, parsed))
+}
+
+struct PlanTargetInput {
+    device: Value,
+    artifact_text: String,
+    secret_material: bool,
+    source: Value,
+    intended_hash: String,
+}
+
+/// Create a push plan: pin inputs, encrypt artifacts, build manifests.
+/// Used by API create + rollback creation. Caller holds no lock across
+/// await (this is sync DB work only).
+fn create_push_plan_inner(
+    st: &AppState,
+    conn: &rusqlite::Connection,
+    actor: &str,
+    name: &str,
+    source_type: &str,
+    kind: &str,
+    inputs: Vec<PlanTargetInput>,
+    wave_size: i64,
+    explicit_waves: Option<Vec<i64>>,
+    abort_count: i64,
+    abort_percent: i64,
+    auto_rollback: bool,
+    ttl_secs: i64,
+    parent_plan_id: Option<i64>,
+) -> Result<i64, Response> {
+    let key = backup_key_or_503(st)?;
+    if inputs.is_empty() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "plan needs at least one target",
+        ));
+    }
+    let now = db::now();
+    let expires_at = now + ttl_secs.clamp(1, 30 * 86400);
+    let _ = conn.execute(
+        "INSERT INTO push_plans(name,source_type,kind,state,wave_size,abort_threshold_count,
+           abort_threshold_percent,auto_rollback,parent_plan_id,created_by,expires_at,created,updated)
+         VALUES(?1,?2,?3,'draft',?4,?5,?6,?7,?8,?9,?10,?11,?11)",
+        rusqlite::params![name, source_type, kind, wave_size, abort_count, abort_percent,
+            auto_rollback as i64, parent_plan_id, actor, expires_at, now],
+    );
+    let plan_id = conn.last_insert_rowid();
+    let waves = explicit_waves.unwrap_or_else(|| push::assign_waves(inputs.len(), wave_size));
+    let mut manifest_hashes = vec![];
+    for (i, input) in inputs.iter().enumerate() {
+        let device = &input.device;
+        let device_id = device["id"].as_i64().unwrap_or(0);
+        let fam = normalize::family_for(&s(device, "vendor"), &s(device, "os_family"));
+        let backup = latest_backup(conn, device_id);
+        let (pre_backup_id, pre_backup_hash) = match &backup {
+            Some(b) => (b["id"].as_i64(), s(b, "blob_hash")),
+            None => (None, String::new()),
+        };
+        if let Some(bid) = pre_backup_id {
+            // pinned backups are never retention-pruned (M2 guard)
+            let _ = conn.execute(
+                "UPDATE backups SET pinned=1 WHERE id=?1",
+                rusqlite::params![bid],
+            );
+        }
+        let artifact_hash = render::sha256_hex(&input.artifact_text);
+        let cipher = key.encrypt_artifact(input.artifact_text.as_bytes(), artifact_hash.as_bytes());
+        let _ = conn.execute(
+            "INSERT INTO push_artifacts(plan_id,device_id,kind,hash,size,nonce,ciphertext,
+               wrapped_dek_nonce,wrapped_dek,secret_material,expires_at,shredded,created)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,?12)",
+            rusqlite::params![
+                plan_id,
+                device_id,
+                kind,
+                artifact_hash,
+                input.artifact_text.len() as i64,
+                cipher.nonce,
+                cipher.ciphertext,
+                cipher.wrapped_dek_nonce,
+                cipher.wrapped_dek,
+                input.secret_material as i64,
+                expires_at,
+                now
+            ],
+        );
+        let artifact_id = conn.last_insert_rowid();
+        let (rollback_method, rollback_supported) = push::rollback_method(fam);
+        let mut manifest = json!({
+            "schema_version": push::MANIFEST_SCHEMA,
+            "plan_id": plan_id, "plan_name": name, "kind": kind,
+            "wave": waves[i],
+            "target": {
+                "device_id": device_id, "device_name": s(device, "name"),
+                "vendor": s(device, "vendor"), "os_family": s(device, "os_family"),
+                "mgmt_ip": s(device, "mgmt_ip"), "site": s(device, "site"),
+                "role": s(device, "role"),
+                "sot_revision": device["updated"],
+                "sot_source": s(device, "source"),
+            },
+            "source": input.source,
+            "artifact": {
+                "ref": format!("forgectm://push-artifacts/{artifact_id}"),
+                "hash": artifact_hash, "size": input.artifact_text.len(),
+                "expires_at": expires_at,
+                "secret_material": input.secret_material,
+                "contains_resolved_secrets": input.secret_material,
+                "secret_resolution": if input.secret_material {
+                    "artifact contains raw backup (secret material); executor must not log/store inputs"
+                } else {
+                    "secret refs only; executor resolves vault refs at apply time"
+                },
+            },
+            "preconditions": {
+                "pre_push_backup_id": pre_backup_id,
+                "pre_push_backup_hash": pre_backup_hash,
+                "device_config_hash_must_equal": pre_backup_hash,
+            },
+            "execution": {
+                "method": push::execution_method(fam, kind),
+                "capability_label": push::CAPABILITY_LABEL,
+                "simulated_capability_acknowledged": false,
+            },
+            "rollback": {
+                "method": rollback_method, "supported": rollback_supported,
+                "capability_label": push::CAPABILITY_LABEL,
+                "backup_hash": pre_backup_hash,
+            },
+            "post_check": {
+                "collect": true,
+                "verify": if kind == "rollback" { "config_hash_equals_backup" }
+                          else if source_type == "remediation" { "compliance_no_fail" }
+                          else { "drift_pass" },
+            },
+            "approval_id": "", "approved_by": "",
+        });
+        let mh = push::manifest_hash(&manifest);
+        manifest["manifest_hash"] = json!(mh);
+        manifest_hashes.push(mh.clone());
+        let _ = conn.execute(
+            "INSERT INTO push_plan_targets(plan_id,device_id,wave,state,artifact_id,manifest_json,
+               manifest_hash,pre_backup_id,pre_backup_hash,intended_hash,created,updated)
+             VALUES(?1,?2,?3,'pending',?4,?5,?6,?7,?8,?9,?10,?10)",
+            rusqlite::params![
+                plan_id,
+                device_id,
+                waves[i],
+                artifact_id,
+                manifest.to_string(),
+                mh,
+                pre_backup_id,
+                pre_backup_hash,
+                input.intended_hash,
+                now
+            ],
+        );
+    }
+    let ph = push::plan_hash(name, source_type, &manifest_hashes);
+    let _ = conn.execute(
+        "UPDATE push_plans SET plan_hash=?1, updated=?2 WHERE id=?3",
+        rusqlite::params![ph, now, plan_id],
+    );
+    push_event(
+        conn,
+        plan_id,
+        None,
+        "created",
+        actor,
+        &json!({"name": name, "source_type": source_type, "kind": kind,
+                "targets": inputs.len(), "plan_hash": ph, "expires_at": expires_at,
+                "capability_label": push::CAPABILITY_LABEL}),
+    );
+    Ok(plan_id)
+}
+
+async fn create_push_plan_ep(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    Json(body): Json<Value>,
+) -> Response {
+    let source_type = s(&body, "source_type");
+    let name = {
+        let n = s(&body, "name");
+        if n.is_empty() {
+            format!("push-plan-{}", db::now())
+        } else {
+            n
+        }
+    };
+    let conn = st.db.0.lock().unwrap();
+    sweep_expired_artifacts(&conn, &a.username);
+    let mut inputs: Vec<PlanTargetInput> = vec![];
+    let mut explicit_waves: Vec<i64> = vec![];
+    if source_type == "render" {
+        let targets = body["targets"].as_array().cloned().unwrap_or_default();
+        if targets.is_empty() {
+            return err(StatusCode::BAD_REQUEST,
+                "render source needs targets:[{device_id,render_id}] (stored M1 renders pin template+vars)");
+        }
+        for t in &targets {
+            let (Some(device_id), Some(render_id)) =
+                (t["device_id"].as_i64(), t["render_id"].as_i64())
+            else {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "each target needs device_id and render_id",
+                );
+            };
+            let Some(device) = device_row(&conn, device_id) else {
+                return err(StatusCode::NOT_FOUND, "device not found");
+            };
+            let render =
+                db::rows_to_json(&conn, "SELECT * FROM renders WHERE id=?1", &[&render_id])
+                    .into_iter()
+                    .next();
+            let Some(render) = render else {
+                return err(StatusCode::NOT_FOUND, "render not found");
+            };
+            if render["device_id"].as_i64() != Some(device_id) {
+                return err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "render was not rendered for this device; refusing mismatched pin",
+                );
+            }
+            if latest_backup(&conn, device_id).is_none() {
+                return err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "no pre-push backup for device; collect first (M2) — plan must pin backup hash",
+                );
+            }
+            explicit_waves.push(t["wave"].as_i64().unwrap_or(0));
+            inputs.push(PlanTargetInput {
+                device,
+                artifact_text: s(&render, "redacted_text"),
+                secret_material: false,
+                source: json!({
+                    "type": "render", "render_id": render_id,
+                    "template_id": render["template_id"],
+                    "template_version": render["template_version"],
+                    "variable_snapshot": render["variable_snapshot"],
+                    "secret_refs": render["secret_refs"],
+                }),
+                intended_hash: s(&render, "hash"),
+            });
+        }
+    } else if source_type == "remediation" {
+        let ids = body["remediation_plan_ids"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "remediation source needs remediation_plan_ids:[...]",
+            );
+        }
+        for idv in &ids {
+            let Some(rid) = idv.as_i64() else { continue };
+            let Some(plan) = plan_row(&conn, rid) else {
+                return err(StatusCode::NOT_FOUND, "remediation plan not found");
+            };
+            let device_id = plan["device_id"].as_i64().unwrap_or(0);
+            let Some(device) = device_row(&conn, device_id) else {
+                return err(StatusCode::NOT_FOUND, "device not found");
+            };
+            if latest_backup(&conn, device_id).is_none() {
+                return err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "no pre-push backup for device; collect first (M2)",
+                );
+            }
+            // Only round-trip-safe generated lines become artifact lines;
+            // guidance items are excluded and noted in the manifest.
+            let mut lines = vec![
+                "! ForgeCTM remediation artifact (M4) — round-trip-safe lines only".to_string(),
+            ];
+            let mut guidance = 0;
+            let mut rule_ids = vec![];
+            for item in plan["items"].as_array().cloned().unwrap_or_default() {
+                match item["action"].as_str().unwrap_or("") {
+                    "add" | "replace" => {
+                        let line = s(&item, "line");
+                        if compliance::round_trip_safe(&line) {
+                            lines.push(format!("+ {line}"));
+                        } else {
+                            guidance += 1;
+                        }
+                    }
+                    "remove" => {
+                        let line = s(&item, "line");
+                        if compliance::round_trip_safe(&line) {
+                            lines.push(format!("- {line}"));
+                        } else {
+                            guidance += 1;
+                        }
+                    }
+                    _ => guidance += 1,
+                }
+                if let Some(r) = item["rule_id"].as_i64() {
+                    rule_ids.push(r);
+                }
+            }
+            if lines.len() == 1 {
+                return err(StatusCode::UNPROCESSABLE_ENTITY,
+                    "remediation plan has no round-trip-safe executable lines (guidance only); refusing empty push artifact");
+            }
+            rule_ids.sort();
+            rule_ids.dedup();
+            explicit_waves.push(0);
+            inputs.push(PlanTargetInput {
+                device,
+                artifact_text: lines.join("\n") + "\n",
+                secret_material: false,
+                source: json!({
+                    "type": "remediation", "remediation_plan_id": rid,
+                    "remediation_plan_hash": plan["hash"],
+                    "rule_ids": rule_ids,
+                    "rule_versions": plan["inputs"]["rule_versions"],
+                    "guidance_items_excluded": guidance,
+                    "secret_refs": [],
+                }),
+                intended_hash: s(&plan, "hash"),
+            });
+        }
+    } else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "source_type must be render|remediation",
+        );
+    }
+    let waves = if explicit_waves.iter().all(|w| *w > 0) {
+        Some(explicit_waves)
+    } else {
+        None
+    };
+    let ttl = body["artifact_ttl_secs"]
+        .as_i64()
+        .unwrap_or_else(|| setting_i64(&conn, "push_artifact_ttl_secs", 86400));
+    match create_push_plan_inner(
+        &st,
+        &conn,
+        &a.username,
+        &name,
+        &source_type,
+        "push",
+        inputs,
+        body["wave_size"].as_i64().unwrap_or(1),
+        waves,
+        body["abort_threshold_count"].as_i64().unwrap_or(0),
+        body["abort_threshold_percent"].as_i64().unwrap_or(0),
+        body["auto_rollback"].as_bool().unwrap_or(false),
+        ttl,
+        None,
+    ) {
+        Ok(plan_id) => {
+            let detail = push_plan_detail(&conn, plan_id).unwrap_or(json!({}));
+            (StatusCode::CREATED, Json(detail)).into_response()
+        }
+        Err(e) => e,
+    }
+}
+
+async fn list_push_plans(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    sweep_expired_artifacts(&conn, "system");
+    let rows = match q.get("state") {
+        Some(state) => db::rows_to_json(
+            &conn,
+            "SELECT * FROM push_plans WHERE state=?1 ORDER BY id DESC LIMIT 100",
+            &[state],
+        ),
+        None => db::rows_to_json(
+            &conn,
+            "SELECT * FROM push_plans ORDER BY id DESC LIMIT 100",
+            &[],
+        ),
+    };
+    Json(
+        json!({"plans": rows, "capability_label": push::CAPABILITY_LABEL,
+        "note": "ForgeCTM never pushes directly; RunForge is the only executor"}),
+    )
+    .into_response()
+}
+
+async fn get_push_plan(State(st): State<AppState>, AxPath(id): AxPath<i64>) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    sweep_expired_artifacts(&conn, "system");
+    match push_plan_detail(&conn, id) {
+        Some(mut p) => {
+            p["runforge"] = runforge_config(&conn);
+            Json(p).into_response()
+        }
+        None => err(StatusCode::NOT_FOUND, "push plan not found"),
+    }
+}
+
+async fn get_push_manifest(
+    State(st): State<AppState>,
+    AxPath(id): AxPath<i64>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    let targets = push_targets(&conn, id);
+    if targets.is_empty() {
+        return err(StatusCode::NOT_FOUND, "push plan not found");
+    }
+    let want = q.get("device_id").and_then(|v| v.parse::<i64>().ok());
+    let manifests: Vec<Value> = targets
+        .iter()
+        .filter(|t| want.is_none() || t["device_id"].as_i64() == want)
+        .map(|t| t["manifest"].clone())
+        .collect();
+    Json(json!({"plan_id": id, "manifests": manifests,
+        "schema": "docs/push-manifest.schema.json"}))
+    .into_response()
+}
+
+async fn simulate_push_plan(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    sweep_expired_artifacts(&conn, &a.username);
+    let Some(plan) = push_plan_row(&conn, id) else {
+        return err(StatusCode::NOT_FOUND, "push plan not found");
+    };
+    if !["draft", "simulation"].contains(&s(&plan, "state").as_str()) {
+        return err(
+            StatusCode::CONFLICT,
+            "simulation only from draft/simulation state",
+        );
+    }
+    let key = match backup_key_or_503(&st) {
+        Ok(k) => k,
+        Err(e) => return e,
+    };
+    let mut per_target = vec![];
+    let mut issues: Vec<String> = vec![];
+    for t in push_targets(&conn, id) {
+        let device_id = t["device_id"].as_i64().unwrap_or(0);
+        let device = device_row(&conn, device_id).unwrap_or(json!({}));
+        let fam = normalize::family_for(&s(&device, "vendor"), &s(&device, "os_family"));
+        if fam.is_none() {
+            issues.push(format!(
+                "{}: vendor UNSUPPORTED, no execution method",
+                s(&t, "device_name")
+            ));
+        }
+        if s(&t, "pre_backup_hash").is_empty() {
+            issues.push(format!(
+                "{}: no pre-push backup pinned",
+                s(&t, "device_name")
+            ));
+        }
+        // decrypt artifact (in memory) + latest backup for redacted diff
+        let art = db::rows_to_json(
+            &conn,
+            "SELECT * FROM push_artifacts WHERE id=?1",
+            &[&t["artifact_id"].as_i64().unwrap_or(0)],
+        )
+        .into_iter()
+        .next();
+        let artifact_text = art.as_ref().and_then(|art| {
+            let nonce = hex::decode(art["nonce"].as_str().unwrap_or("")).ok()?;
+            let ct = hex::decode(art["ciphertext"].as_str().unwrap_or("")).ok()?;
+            let wn = hex::decode(art["wrapped_dek_nonce"].as_str().unwrap_or("")).ok()?;
+            let wd = hex::decode(art["wrapped_dek"].as_str().unwrap_or("")).ok()?;
+            key.decrypt_artifact(&nonce, &ct, &wn, &wd, s(art, "hash").as_bytes())
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).to_string())
+        });
+        let diff = match (&artifact_text, latest_backup(&conn, device_id)) {
+            (Some(text), Some(b)) => match decrypt_backup(&st, &conn, &b) {
+                Ok(raw) => {
+                    let actual =
+                        normalize::normalize(&raw, &s(&device, "vendor"), &s(&device, "os_family"));
+                    let intended =
+                        normalize::normalize(text, &s(&device, "vendor"), &s(&device, "os_family"));
+                    normalize::diff_normalized(&intended, &actual)
+                }
+                Err(_) => json!({"error": "backup decrypt failed"}),
+            },
+            _ => json!({"error": "artifact or backup unavailable"}),
+        };
+        if artifact_text.is_none() {
+            issues.push(format!(
+                "{}: artifact unavailable/shredded",
+                s(&t, "device_name")
+            ));
+        }
+        per_target.push(json!({
+            "device_id": device_id, "device_name": t["device_name"], "wave": t["wave"],
+            "diff": diff, "rollback_method": t["manifest"]["rollback"]["method"],
+            "rollback_supported": t["manifest"]["rollback"]["supported"],
+            "capability_label": push::CAPABILITY_LABEL,
+        }));
+    }
+    let simulation = json!({
+        "simulated_at": db::now(), "by": a.username, "issues": issues,
+        "targets": per_target,
+        "note": "dry-run only: no device contact, no RunForge submission",
+    });
+    let _ = conn.execute(
+        "UPDATE push_plans SET simulation_json=?1, updated=?2 WHERE id=?3",
+        rusqlite::params![simulation.to_string(), db::now(), id],
+    );
+    if let Err(e) = transition_plan(
+        &conn,
+        id,
+        "simulation",
+        &a.username,
+        &json!({"issues": simulation["issues"]}),
+    ) {
+        return e;
+    }
+    let mut detail = push_plan_detail(&conn, id).unwrap_or(json!({}));
+    detail["simulation"] = simulation;
+    Json(detail).into_response()
+}
+
+async fn request_approval_ep(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    sweep_expired_artifacts(&conn, &a.username);
+    match transition_plan(&conn, id, "awaiting_approval", &a.username, &json!({})) {
+        Ok(()) => Json(push_plan_detail(&conn, id).unwrap_or(json!({}))).into_response(),
+        Err(e) => e,
+    }
+}
+
+async fn approve_push_plan(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+    Json(body): Json<Value>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    sweep_expired_artifacts(&conn, &a.username);
+    let Some(plan) = push_plan_row(&conn, id) else {
+        return err(StatusCode::NOT_FOUND, "push plan not found");
+    };
+    if s(&plan, "state") != "awaiting_approval" {
+        return err(StatusCode::CONFLICT, "plan is not awaiting approval");
+    }
+    // Unsupported rollback/execution blocks approval, stated pre-approval.
+    for t in push_targets(&conn, id) {
+        if t["manifest"]["execution"]["method"].is_null() {
+            return err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "a target has no execution method (UNSUPPORTED vendor); approval blocked",
+            );
+        }
+    }
+    let sod = setting_i64(&conn, "push_sod_required", 1) == 1;
+    if let Err(msg) = push::approve_decision(
+        &a.username,
+        &a.role,
+        &s(&plan, "created_by"),
+        sod,
+        true,
+        body["acknowledge_simulated_capability"]
+            .as_bool()
+            .unwrap_or(false),
+    ) {
+        return err(StatusCode::FORBIDDEN, &msg);
+    }
+    let approval_id = format!(
+        "appr-{}",
+        &render::sha256_hex(&format!("{}:{}:{}", id, s(&plan, "plan_hash"), db::now()))[..16]
+    );
+    // Bind approval into every manifest (hash recomputed; plan hash too).
+    let mut hashes = vec![];
+    for t in push_targets(&conn, id) {
+        let mut m = t["manifest"].clone();
+        m["approval_id"] = json!(approval_id);
+        m["approved_by"] = json!(a.username);
+        m["execution"]["simulated_capability_acknowledged"] = json!(true);
+        let mh = push::manifest_hash(&m);
+        m["manifest_hash"] = json!(mh);
+        hashes.push(mh.clone());
+        let _ = conn.execute(
+            "UPDATE push_plan_targets SET manifest_json=?1, manifest_hash=?2, state='approved', updated=?3 WHERE id=?4",
+            rusqlite::params![m.to_string(), mh, db::now(), t["id"].as_i64().unwrap_or(0)],
+        );
+    }
+    let ph = push::plan_hash(&s(&plan, "name"), &s(&plan, "source_type"), &hashes);
+    let _ = conn.execute(
+        "UPDATE push_plans SET plan_hash=?1, approved_by=?2, approval_id=?3, approved_at=?4, simulated_ack=1, updated=?4 WHERE id=?5",
+        rusqlite::params![ph, a.username, approval_id, db::now(), id],
+    );
+    match transition_plan(
+        &conn,
+        id,
+        "approved",
+        &a.username,
+        &json!({"approval_id": approval_id, "plan_hash": ph,
+                "simulated_capability_acknowledged": true}),
+    ) {
+        Ok(()) => Json(push_plan_detail(&conn, id).unwrap_or(json!({}))).into_response(),
+        Err(e) => e,
+    }
+}
+
+async fn reject_push_plan(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+) -> Response {
+    if !["admin", "approver"].contains(&a.role.as_str()) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "reject requires approver or admin role",
+        );
+    }
+    let conn = st.db.0.lock().unwrap();
+    match transition_plan(&conn, id, "draft", &a.username, &json!({"rejected": true})) {
+        Ok(()) => Json(push_plan_detail(&conn, id).unwrap_or(json!({}))).into_response(),
+        Err(e) => e,
+    }
+}
+
+async fn cancel_push_plan(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    match transition_plan(
+        &conn,
+        id,
+        "invalidated",
+        &a.username,
+        &json!({"cancelled": true}),
+    ) {
+        Ok(()) => Json(push_plan_detail(&conn, id).unwrap_or(json!({}))).into_response(),
+        Err(e) => e,
+    }
+}
+
+/// Decrypt one target artifact (memory only; sent to RunForge as
+/// artifact_b64 — secret refs only for push, raw backup for rollback).
+fn artifact_plaintext(
+    st: &AppState,
+    conn: &rusqlite::Connection,
+    artifact_id: i64,
+) -> Result<(Vec<u8>, Value), String> {
+    let key = st.backup_key.as_ref().map_err(|e| e.clone())?;
+    let art = db::rows_to_json(
+        conn,
+        "SELECT * FROM push_artifacts WHERE id=?1",
+        &[&artifact_id],
+    )
+    .into_iter()
+    .next()
+    .ok_or("artifact not found")?;
+    if art["shredded"].as_i64().unwrap_or(0) == 1 {
+        return Err("artifact crypto-shredded/expired".into());
+    }
+    let dec = |k: &str| {
+        hex::decode(art[k].as_str().unwrap_or("")).map_err(|_| "artifact corrupt".to_string())
+    };
+    let plain = key.decrypt_artifact(
+        &dec("nonce")?,
+        &dec("ciphertext")?,
+        &dec("wrapped_dek_nonce")?,
+        &dec("wrapped_dek")?,
+        s(&art, "hash").as_bytes(),
+    )?;
+    if render::sha256_hex(std::str::from_utf8(&plain).unwrap_or("")) != s(&art, "hash") {
+        return Err("artifact integrity check failed: hash mismatch".into());
+    }
+    Ok((plain, art))
+}
+
+/// Submit one wave: re-collect each target read-only, verify device
+/// config hash == pinned pre-push hash, then RunForge run per target.
+async fn submit_wave(
+    st: &AppState,
+    plan_id: i64,
+    wave: i64,
+    actor: &str,
+) -> Result<Value, Response> {
+    let (cfg, targets) = {
+        let conn = st.db.0.lock().unwrap();
+        sweep_expired_artifacts(&conn, actor);
+        let plan = push_plan_row(&conn, plan_id)
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, "push plan not found"))?;
+        if db::now() >= plan["expires_at"].as_i64().unwrap_or(0) {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "plan expired; artifact crypto-shredded, create a new plan",
+            ));
+        }
+        let cfg = runforge_config(&conn);
+        if !cfg["configured"].as_bool().unwrap_or(false) {
+            push_event(
+                &conn,
+                plan_id,
+                None,
+                "submit_blocked_unconfigured",
+                actor,
+                &json!({"error": "RunForge not configured; plan stays approved-not-submitted, no fake execution"}),
+            );
+            return Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                "error": "RunForge not configured (base_url/project_id/template_id); plan stays approved-not-submitted",
+                "kind": "runforge_unconfigured", "state": s(&plan, "state"),
+            }))).into_response());
+        }
+        let targets: Vec<Value> = push_targets(&conn, plan_id)
+            .into_iter()
+            .filter(|t| {
+                t["wave"].as_i64() == Some(wave)
+                    && ["approved", "pending"].contains(&s(t, "state").as_str())
+            })
+            .collect();
+        (cfg, targets)
+    };
+    if targets.is_empty() {
+        return Ok(json!({"wave": wave, "submitted": 0, "note": "no pending targets in wave"}));
+    }
+    let mut submitted = vec![];
+    for t in &targets {
+        let device_id = t["device_id"].as_i64().unwrap_or(0);
+        // Pre-push re-verify: fresh read-only collection, hash must
+        // equal pinned pre-push backup hash (out-of-band change check).
+        let (code, collect_body) = collect_device(st, device_id, actor, "pre-push-verify").await;
+        let current_hash = collect_body["config_hash"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        if code != StatusCode::OK || current_hash != s(t, "pre_backup_hash") {
+            let conn = st.db.0.lock().unwrap();
+            let _ = conn.execute(
+                "UPDATE push_plan_targets SET state='invalidated', error=?1, updated=?2 WHERE id=?3",
+                rusqlite::params![
+                    format!("pre-push device hash mismatch: pinned {} current {} (collect {})",
+                        s(t, "pre_backup_hash"), current_hash, code),
+                    db::now(), t["id"].as_i64().unwrap_or(0)],
+            );
+            push_event(
+                &conn,
+                plan_id,
+                Some(device_id),
+                "invalidated",
+                actor,
+                &json!({"reason": "pre-push device config hash != pinned backup hash",
+                        "pinned": s(t, "pre_backup_hash"), "current": current_hash}),
+            );
+            let _ = transition_plan(
+                &conn,
+                plan_id,
+                "invalidated",
+                actor,
+                &json!({"device_id": device_id, "reason": "pre-push hash mismatch"}),
+            );
+            return Err((StatusCode::CONFLICT, Json(json!({
+                "error": "pre-push device config changed since backup; plan invalidated, no execution",
+                "kind": "pre_push_hash_mismatch", "device_id": device_id,
+                "pinned": s(t, "pre_backup_hash"), "current": current_hash,
+            }))).into_response());
+        }
+        // Artifact bytes (memory) -> RunForge inputs with manifest.
+        let (plain, manifest) = {
+            let conn = st.db.0.lock().unwrap();
+            match artifact_plaintext(st, &conn, t["artifact_id"].as_i64().unwrap_or(0)) {
+                Ok((plain, _)) => (plain, t["manifest"].clone()),
+                Err(e) => return Err(err(StatusCode::CONFLICT, &e)),
+            }
+        };
+        let path = format!(
+            "/api/projects/{}/templates/{}/run",
+            cfg["project_id"].as_str().unwrap_or(""),
+            cfg["template_id"].as_str().unwrap_or("")
+        );
+        let inputs = json!({
+            "forgectm_manifest": manifest,
+            "artifact_b64": b64_encode(&plain),
+            "artifact_hash": manifest["artifact"]["hash"],
+        });
+        let body = json!({"inputs": inputs,
+            "idempotency_key": format!("{}:{}", manifest["manifest_hash"].as_str().unwrap_or(""), device_id)});
+        match runforge_http(&cfg, "POST", &path, Some(&body)).await {
+            Ok((status, resp)) if (200..300).contains(&(status as i32)) => {
+                let run_id = resp["id"]
+                    .as_str()
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| resp["id"].to_string());
+                let conn = st.db.0.lock().unwrap();
+                let _ = conn.execute(
+                    "UPDATE push_plan_targets SET state='submitted', runforge_execution_id=?1, updated=?2 WHERE id=?3",
+                    rusqlite::params![run_id, db::now(), t["id"].as_i64().unwrap_or(0)],
+                );
+                let _ = conn.execute(
+                    "INSERT INTO executions(plan_id,device_id,wave,runforge_execution_id,state,actor,detail_json,started)
+                     VALUES(?1,?2,?3,?4,'submitted',?5,?6,?7)",
+                    rusqlite::params![plan_id, device_id, wave, run_id, actor,
+                        json!({"manifest_hash": manifest["manifest_hash"]}).to_string(), db::now()],
+                );
+                push_event(
+                    &conn,
+                    plan_id,
+                    Some(device_id),
+                    "submitted",
+                    actor,
+                    &json!({"wave": wave, "runforge_execution_id": run_id,
+                            "manifest_hash": manifest["manifest_hash"]}),
+                );
+                submitted.push(json!({"device_id": device_id, "runforge_execution_id": run_id}));
+            }
+            Ok((status, resp)) => {
+                let conn = st.db.0.lock().unwrap();
+                push_event(
+                    &conn,
+                    plan_id,
+                    Some(device_id),
+                    "submit_rejected",
+                    actor,
+                    &json!({"runforge_status": status,
+                            "error": resp["error"].as_str().unwrap_or("rejected"),
+                            "kind": resp["kind"]}),
+                );
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "error": format!("RunForge rejected submission (HTTP {status}): {}",
+                            resp["error"].as_str().unwrap_or("")),
+                        "kind": resp["kind"].as_str().unwrap_or("runforge_rejected"),
+                        "state": "approved-not-submitted for this target",
+                    })),
+                )
+                    .into_response());
+            }
+            Err(e) => {
+                let conn = st.db.0.lock().unwrap();
+                push_event(
+                    &conn,
+                    plan_id,
+                    Some(device_id),
+                    "submit_unreachable",
+                    actor,
+                    &json!({"error": e}),
+                );
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "error": e, "kind": "runforge_unreachable",
+                        "state": "approved-not-submitted; retry submit",
+                    })),
+                )
+                    .into_response());
+            }
+        }
+    }
+    {
+        let conn = st.db.0.lock().unwrap();
+        let _ = transition_plan(&conn, plan_id, "submitted", actor, &json!({"wave": wave}));
+    }
+    Ok(json!({"wave": wave, "submitted": submitted.len(), "targets": submitted}))
+}
+
+async fn submit_push_plan(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+) -> Response {
+    let wave = {
+        let conn = st.db.0.lock().unwrap();
+        sweep_expired_artifacts(&conn, &a.username);
+        let Some(plan) = push_plan_row(&conn, id) else {
+            return err(StatusCode::NOT_FOUND, "push plan not found");
+        };
+        if s(&plan, "state") != "approved" {
+            return err(
+                StatusCode::CONFLICT,
+                &format!(
+                    "submit requires approved state, plan is {}",
+                    s(&plan, "state")
+                ),
+            );
+        }
+        push_targets(&conn, id)
+            .iter()
+            .filter(|t| ["approved", "pending"].contains(&s(t, "state").as_str()))
+            .map(|t| t["wave"].as_i64().unwrap_or(1))
+            .min()
+            .unwrap_or(1)
+    };
+    match submit_wave(&st, id, wave, &a.username).await {
+        Ok(v) => {
+            let conn = st.db.0.lock().unwrap();
+            let mut detail = push_plan_detail(&conn, id).unwrap_or(json!({}));
+            detail["submit"] = v;
+            Json(detail).into_response()
+        }
+        Err(e) => e,
+    }
+}
+
+/// Post-check one target: read-only re-collect + verify per manifest.
+async fn post_check_target(st: &AppState, _plan: &Value, t: &Value, actor: &str) -> (bool, String) {
+    let device_id = t["device_id"].as_i64().unwrap_or(0);
+    let (code, body) = collect_device(st, device_id, actor, "post-check").await;
+    if code != StatusCode::OK {
+        return (false, format!("post-check collection failed ({code})"));
+    }
+    let verify = t["manifest"]["post_check"]["verify"].as_str().unwrap_or("");
+    let conn = st.db.0.lock().unwrap();
+    let post_backup_id = body["backup_id"].as_i64();
+    let _ = conn.execute(
+        "UPDATE push_plan_targets SET post_backup_id=?1, updated=?2 WHERE id=?3",
+        rusqlite::params![post_backup_id, db::now(), t["id"].as_i64().unwrap_or(0)],
+    );
+    match verify {
+        "config_hash_equals_backup" => {
+            let cur = body["config_hash"].as_str().unwrap_or("");
+            // intended_hash pins the ORIGINAL pre-push backup hash;
+            // pre_backup_hash on a rollback target is the config
+            // before rollback (submit precondition), not the goal.
+            (
+                cur == s(t, "intended_hash"),
+                format!(
+                    "collected hash {cur} vs original pre-push {}",
+                    s(t, "intended_hash")
+                ),
+            )
+        }
+        "compliance_no_fail" => {
+            let rule_ids: Vec<i64> = t["manifest"]["source"]["rule_ids"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|v| v.as_i64())
+                .collect();
+            let fails: Vec<Value> = body["compliance"].as_array().cloned().unwrap_or_default();
+            // compliance states are by rule name; re-evaluate for ids
+            let device = device_row(&conn, device_id).unwrap_or(json!({}));
+            let run = evaluate_device(st, &conn, &device, actor, "post-check", None);
+            let bad: Vec<String> = run["results"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .filter(|r| {
+                    rule_ids.contains(&r["rule_id"].as_i64().unwrap_or(0))
+                        && r["effective_state"].as_str() == Some("FAIL")
+                })
+                .map(|r| s(r, "rule_name"))
+                .collect();
+            let _ = fails;
+            (
+                bad.is_empty(),
+                format!("targeted rules still FAIL: {bad:?}"),
+            )
+        }
+        _ => {
+            // drift_pass against the pinned render
+            let device = device_row(&conn, device_id).unwrap_or(json!({}));
+            let render_id = t["manifest"]["source"]["render_id"].as_i64();
+            match compute_drift(st, &conn, &device, None, render_id, actor) {
+                Ok(d) => (
+                    d["state"].as_str() == Some("PASS"),
+                    format!("drift state {} ({})", s(&d, "state"), s(&d, "reason")),
+                ),
+                Err(_) => (false, "drift compute failed".into()),
+            }
+        }
+    }
+}
+
+async fn poll_push_plan(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+) -> Response {
+    // 1) poll RunForge for submitted/executing targets
+    let (cfg, plan_snapshot, active) = {
+        let conn = st.db.0.lock().unwrap();
+        sweep_expired_artifacts(&conn, &a.username);
+        let Some(plan) = push_plan_row(&conn, id) else {
+            return err(StatusCode::NOT_FOUND, "push plan not found");
+        };
+        let active: Vec<Value> = push_targets(&conn, id)
+            .into_iter()
+            .filter(|t| ["submitted", "executing"].contains(&s(t, "state").as_str()))
+            .collect();
+        (runforge_config(&conn), plan, active)
+    };
+    let mut notes = vec![];
+    for t in &active {
+        let run_id = s(t, "runforge_execution_id");
+        let device_id = t["device_id"].as_i64().unwrap_or(0);
+        match runforge_http(&cfg, "GET", &format!("/api/runs/{run_id}"), None).await {
+            Ok((200, run)) => {
+                let status = run["status"].as_str().unwrap_or("unknown").to_string();
+                match status.as_str() {
+                    "success" => {
+                        {
+                            let conn = st.db.0.lock().unwrap();
+                            let _ = conn.execute(
+                                "UPDATE push_plan_targets SET state='verifying', updated=?1 WHERE id=?2",
+                                rusqlite::params![db::now(), t["id"].as_i64().unwrap_or(0)]);
+                            push_event(&conn, id, Some(device_id), "verifying", &a.username,
+                                &json!({"runforge_execution_id": run_id,
+                                        "note": "execution ack != verified; post-check collection next"}));
+                        }
+                        let (ok, why) = post_check_target(&st, &plan_snapshot, t, &a.username).await;
+                        let conn = st.db.0.lock().unwrap();
+                        let new_state = if ok { "completed" } else { "verification_required" };
+                        let _ = conn.execute(
+                            "UPDATE push_plan_targets SET state=?1, post_check_state=?2, error=?3, updated=?4 WHERE id=?5",
+                            rusqlite::params![new_state, if ok { "verified" } else { "failed" },
+                                if ok { String::new() } else { why.clone() }, db::now(),
+                                t["id"].as_i64().unwrap_or(0)]);
+                        let _ = conn.execute(
+                            "UPDATE executions SET state=?1, finished=?2 WHERE plan_id=?3 AND device_id=?4 AND finished IS NULL",
+                            rusqlite::params![new_state, db::now(), id, device_id]);
+                        push_event(&conn, id, Some(device_id), new_state, &a.username,
+                            &json!({"runforge_execution_id": run_id, "post_check": why}));
+                        notes.push(json!({"device_id": device_id, "state": new_state, "post_check": why}));
+                    }
+                    "failed" | "cancelled" | "unknown" => {
+                        let conn = st.db.0.lock().unwrap();
+                        let _ = conn.execute(
+                            "UPDATE push_plan_targets SET state='failed', error=?1, updated=?2 WHERE id=?3",
+                            rusqlite::params![format!("runforge run {status}"), db::now(),
+                                t["id"].as_i64().unwrap_or(0)]);
+                        let _ = conn.execute(
+                            "UPDATE executions SET state='failed', finished=?1 WHERE plan_id=?2 AND device_id=?3 AND finished IS NULL",
+                            rusqlite::params![db::now(), id, device_id]);
+                        push_event(&conn, id, Some(device_id), "failed", &a.username,
+                            &json!({"runforge_execution_id": run_id, "run_status": status}));
+                        notes.push(json!({"device_id": device_id, "state": "failed"}));
+                    }
+                    _ => {
+                        let conn = st.db.0.lock().unwrap();
+                        let _ = conn.execute(
+                            "UPDATE push_plan_targets SET state='executing', updated=?1 WHERE id=?2",
+                            rusqlite::params![db::now(), t["id"].as_i64().unwrap_or(0)]);
+                        notes.push(json!({"device_id": device_id, "state": "executing", "run_status": status}));
+                    }
+                }
+            }
+            Ok((status, resp)) => notes.push(json!({"device_id": device_id,
+                "error": format!("runforge poll HTTP {status}: {}", resp["error"].as_str().unwrap_or(""))})),
+            Err(e) => notes.push(json!({"device_id": device_id, "error": e})),
+        }
+    }
+    // 2) wave gating + abort + plan state rollup
+    let (next_wave, rollup) = {
+        let conn = st.db.0.lock().unwrap();
+        let plan = push_plan_row(&conn, id).unwrap_or(json!({}));
+        let targets = push_targets(&conn, id);
+        let total = targets.len();
+        let failures = targets
+            .iter()
+            .filter(|t| {
+                ["failed", "verification_required", "invalidated"].contains(&s(t, "state").as_str())
+            })
+            .count();
+        let abort = push::abort_triggered(
+            failures,
+            total,
+            plan["abort_threshold_count"].as_i64().unwrap_or(0),
+            plan["abort_threshold_percent"].as_i64().unwrap_or(0),
+        );
+        let pending_waves: Vec<i64> = targets
+            .iter()
+            .filter(|t| ["approved", "pending"].contains(&s(t, "state").as_str()))
+            .map(|t| t["wave"].as_i64().unwrap_or(1))
+            .collect();
+        let in_flight = targets
+            .iter()
+            .any(|t| ["submitted", "executing", "verifying"].contains(&s(t, "state").as_str()));
+        if abort && !pending_waves.is_empty() {
+            let _ = conn.execute(
+                "UPDATE push_plan_targets SET state='aborted', error='abort threshold reached; later waves stopped', updated=?1
+                 WHERE plan_id=?2 AND state IN ('approved','pending')",
+                rusqlite::params![db::now(), id]);
+            push_event(
+                &conn,
+                id,
+                None,
+                "aborted",
+                &a.username,
+                &json!({"failures": failures, "total": total}),
+            );
+        }
+        let targets = push_targets(&conn, id);
+        let all_completed = targets.iter().all(|t| s(t, "state") == "completed");
+        let any_failed = targets
+            .iter()
+            .any(|t| ["failed", "aborted", "invalidated"].contains(&s(t, "state").as_str()));
+        let any_verify = targets
+            .iter()
+            .any(|t| s(t, "state") == "verification_required");
+        let still_pending = targets
+            .iter()
+            .any(|t| ["approved", "pending"].contains(&s(t, "state").as_str()));
+        let next = if !abort
+            && !in_flight
+            && still_pending
+            && ["submitted", "executing", "verifying"].contains(&s(&plan, "state").as_str())
+        {
+            pending_waves.iter().min().cloned()
+        } else {
+            None
+        };
+        let rollup = if all_completed {
+            Some("completed")
+        } else if !in_flight && !still_pending && any_failed {
+            Some("failed")
+        } else if !in_flight && !still_pending && any_verify {
+            Some("verification_required")
+        } else if in_flight {
+            Some("executing")
+        } else {
+            None
+        };
+        (next, rollup)
+    };
+    if let Some(wave) = next_wave {
+        // Wave N+1 only after wave N verified (targets completed).
+        match submit_wave(&st, id, wave, &a.username).await {
+            Ok(v) => notes.push(json!({"next_wave_submitted": v})),
+            Err(resp) => {
+                let conn = st.db.0.lock().unwrap();
+                let mut detail = push_plan_detail(&conn, id).unwrap_or(json!({}));
+                detail["poll"] = json!(notes);
+                detail["next_wave_error"] = json!("submit of next wave failed; see audit/events");
+                let _ = resp;
+                return Json(detail).into_response();
+            }
+        }
+    } else if let Some(state) = rollup {
+        let conn = st.db.0.lock().unwrap();
+        let cur = push_plan_row(&conn, id)
+            .map(|p| s(&p, "state"))
+            .unwrap_or_default();
+        if cur != state && push::can_transition(&cur, state) {
+            let _ = transition_plan(&conn, id, state, &a.username, &json!({}));
+            // Completed rollback marks the parent plan rolled_back.
+            if state == "completed" {
+                if let Some(plan) = push_plan_row(&conn, id) {
+                    if s(&plan, "kind") == "rollback" {
+                        if let Some(parent_id) = plan["parent_plan_id"].as_i64() {
+                            if let Some(parent) = push_plan_row(&conn, parent_id) {
+                                let pstate = s(&parent, "state");
+                                if push::can_transition(&pstate, "rolled_back") {
+                                    let _ = transition_plan(
+                                        &conn,
+                                        parent_id,
+                                        "rolled_back",
+                                        &a.username,
+                                        &json!({"rollback_plan_id": id}),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // auto-rollback (default off): verification failure triggers a
+        // pre-authorized rollback plan submission.
+        if state == "verification_required" {
+            let plan = push_plan_row(&conn, id).unwrap_or(json!({}));
+            if plan["auto_rollback"].as_i64().unwrap_or(0) == 1 && s(&plan, "kind") == "push" {
+                notes.push(json!({"auto_rollback": "trigger via POST /rollback (pre-authorized by original approval); not auto-submitted in fixture scope"}));
+            }
+        }
+    }
+    let conn = st.db.0.lock().unwrap();
+    let mut detail = push_plan_detail(&conn, id).unwrap_or(json!({}));
+    detail["poll"] = json!(notes);
+    Json(detail).into_response()
+}
+
+async fn rollback_push_plan(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !body["acknowledge_rollback_secret_transfer"]
+        .as_bool()
+        .unwrap_or(false)
+    {
+        return err(
+            StatusCode::FORBIDDEN,
+            "rollback artifact is the raw pre-push backup (secret material): \
+             explicit acknowledge_rollback_secret_transfer=true required",
+        );
+    }
+    let (inputs, parent) = {
+        let conn = st.db.0.lock().unwrap();
+        sweep_expired_artifacts(&conn, &a.username);
+        let Some(plan) = push_plan_row(&conn, id) else {
+            return err(StatusCode::NOT_FOUND, "push plan not found");
+        };
+        if ![
+            "completed",
+            "failed",
+            "verification_required",
+            "executing",
+            "submitted",
+        ]
+        .contains(&s(&plan, "state").as_str())
+        {
+            return err(
+                StatusCode::CONFLICT,
+                &format!(
+                    "rollback needs an executed/attempted plan, plan is {}",
+                    s(&plan, "state")
+                ),
+            );
+        }
+        let mut inputs = vec![];
+        for t in push_targets(&conn, id) {
+            if !["completed", "failed", "verification_required"].contains(&s(&t, "state").as_str())
+            {
+                continue;
+            }
+            let device_id = t["device_id"].as_i64().unwrap_or(0);
+            let device = device_row(&conn, device_id).unwrap_or(json!({}));
+            let backup = backup_row(&conn, t["pre_backup_id"].as_i64().unwrap_or(0));
+            let Some(backup) = backup else {
+                return err(
+                    StatusCode::CONFLICT,
+                    "pre-push backup missing; rollback impossible",
+                );
+            };
+            let raw = match decrypt_backup(&st, &conn, &backup) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            inputs.push(PlanTargetInput {
+                device,
+                artifact_text: raw,
+                secret_material: true,
+                source: json!({
+                    "type": "rollback", "parent_plan_id": id,
+                    "pre_push_backup_id": t["pre_backup_id"],
+                    "pre_push_backup_hash": t["pre_backup_hash"],
+                    "secret_refs": [],
+                }),
+                intended_hash: s(&t, "pre_backup_hash"),
+            });
+        }
+        if inputs.is_empty() {
+            return err(StatusCode::CONFLICT, "no executed targets to roll back");
+        }
+        (inputs, plan)
+    };
+    let conn = st.db.0.lock().unwrap();
+    let ttl = setting_i64(&conn, "push_artifact_ttl_secs", 86400);
+    let rollback_id = match create_push_plan_inner(
+        &st,
+        &conn,
+        &a.username,
+        &format!("rollback of plan {id} ({})", s(&parent, "name")),
+        "rollback",
+        "rollback",
+        inputs,
+        1,
+        None,
+        0,
+        0,
+        false,
+        ttl,
+        Some(id),
+    ) {
+        Ok(rid) => rid,
+        Err(e) => return e,
+    };
+    push_event(
+        &conn,
+        id,
+        None,
+        "rollback_created",
+        &a.username,
+        &json!({"rollback_plan_id": rollback_id,
+                "note": "rollback plan needs its own simulation+approval (SoD) before submit"}),
+    );
+    let mut detail = push_plan_detail(&conn, rollback_id).unwrap_or(json!({}));
+    detail["parent_plan_id"] = json!(id);
+    detail["note"] = json!(
+        "rollback is a new hash-pinned plan: simulate -> approve -> submit via RunForge; \
+         artifact is secret material, executor must not log/store inputs"
+    );
+    (StatusCode::CREATED, Json(detail)).into_response()
+}
+
+async fn list_executions(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    let mut rows = db::rows_to_json(
+        &conn,
+        "SELECT e.*, d.name AS device_name, p.name AS plan_name
+         FROM executions e JOIN devices d ON d.id=e.device_id
+         JOIN push_plans p ON p.id=e.plan_id ORDER BY e.id DESC LIMIT 200",
+        &[],
+    );
+    if let Some(v) = q.get("plan_id") {
+        rows.retain(|r| r["plan_id"].as_i64().map(|x| x.to_string()) == Some(v.clone()));
+    }
+    if let Some(v) = q.get("device_id") {
+        rows.retain(|r| r["device_id"].as_i64().map(|x| x.to_string()) == Some(v.clone()));
+    }
+    if let Some(v) = q.get("status") {
+        rows.retain(|r| r["state"].as_str() == Some(v.as_str()));
+    }
+    if let Some(v) = q.get("actor") {
+        rows.retain(|r| r["actor"].as_str() == Some(v.as_str()));
+    }
+    Json(json!({"executions": rows})).into_response()
+}
+
 // ---------- settings ----------
 
 async fn get_settings_ep(State(st): State<AppState>) -> Response {
@@ -3149,6 +4787,13 @@ async fn get_settings_ep(State(st): State<AppState>) -> Response {
         "staleness_ttl_secs": setting_i64(&conn, "staleness_ttl_secs", 86400),
         "retention_keep_n": setting_i64(&conn, "retention_keep_n", 20),
         "retention_keep_days": setting_i64(&conn, "retention_keep_days", 90),
+        "runforge": runforge_config(&conn),
+        "push": {
+            "sod_required": setting_i64(&conn, "push_sod_required", 1) == 1,
+            "artifact_ttl_secs": setting_i64(&conn, "push_artifact_ttl_secs", 86400),
+            "executor": "RunForge only; ForgeCTM never pushes directly",
+            "roles": "operator creates/simulates/submits, approver|admin approves (SoD default on), viewer read-only",
+        },
         "collection": "read-only SSH, default-off per device, allowlisted show/display command only",
         "ssh_transport": "russh (pure Rust), host-key pinned/TOFU, no accept-all mode",
     }))
@@ -3179,7 +4824,44 @@ async fn put_settings_ep(
             db::set_setting(&conn, key, &v.to_string());
         }
     }
-    db::audit(&conn, &a.username, "settings.put", "settings", &body);
+    if let Some(v) = body["push_artifact_ttl_secs"].as_i64() {
+        if !(1..=30 * 86400i64).contains(&v) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "push_artifact_ttl_secs out of range",
+            );
+        }
+        db::set_setting(&conn, "push_artifact_ttl_secs", &v.to_string());
+    }
+    if let Some(v) = body["push_sod_required"].as_bool() {
+        db::set_setting(&conn, "push_sod_required", if v { "1" } else { "0" });
+    }
+    for key in [
+        "runforge_base_url",
+        "runforge_project_id",
+        "runforge_template_id",
+        "runforge_token_ref",
+    ] {
+        if let Some(v) = body[key].as_str() {
+            if key == "runforge_token_ref"
+                && !v.is_empty()
+                && !v.starts_with("env:")
+                && !v.starts_with("file:")
+            {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "runforge_token_ref must be env:NAME or file:/path (never plaintext token)",
+                );
+            }
+            db::set_setting(&conn, key, v);
+        }
+    }
+    // audit without echoing token_ref value beyond its kind
+    let mut audit_body = body.clone();
+    if audit_body.get("runforge_token_ref").is_some() {
+        audit_body["runforge_token_ref"] = json!("<ref set>");
+    }
+    db::audit(&conn, &a.username, "settings.put", "settings", &audit_body);
     Json(json!({"ok": true,
         "staleness_ttl_secs": setting_i64(&conn, "staleness_ttl_secs", 86400),
         "retention_keep_n": setting_i64(&conn, "retention_keep_n", 20),
@@ -3248,7 +4930,7 @@ async fn health(State(st): State<AppState>) -> Response {
     );
     Json(
         json!({"status": "ok", "service": "forgectm", "version": env!("CARGO_PKG_VERSION"),
-        "milestone": "M3", "mode": if st.ui_enabled { "gui+api" } else { "api-only" },
+        "milestone": "M4", "mode": if st.ui_enabled { "gui+api" } else { "api-only" },
         "gui": st.ui_enabled, "db": "sqlite-wal",
         "templates": count("SELECT COUNT(*) FROM templates"),
         "devices": count("SELECT COUNT(*) FROM devices"),
@@ -3262,8 +4944,13 @@ async fn health(State(st): State<AppState>) -> Response {
         "compliance_latest_by_effective_state": compliance_counts(&conn),
         "compliance_rules": count("SELECT COUNT(*) FROM compliance_rules WHERE enabled=1"),
         "remediation_plans": count("SELECT COUNT(*) FROM remediation_plans"),
-        "not_in_m3": ["push via RunForge (M4)", "ZTP (M5)",
-                      "live ForgeSoT/RunForge/vault"]}),
+        "push_plans_by_state": db::rows_to_json(&conn,
+            "SELECT state, COUNT(*) AS n FROM push_plans GROUP BY state", &[]),
+        "pending_approvals": count("SELECT COUNT(*) FROM push_plans WHERE state='awaiting_approval'"),
+        "active_executions": count("SELECT COUNT(*) FROM push_plan_targets WHERE state IN ('submitted','executing','verifying')"),
+        "runforge_configured": runforge_config(&conn)["configured"],
+        "not_in_m4": ["ZTP (M5)", "live ForgeSoT/vault",
+                      "real RunForge/device verification (fixture-tested only)"]}),
     )
     .into_response()
 }
@@ -3484,6 +5171,63 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "/api/remediation-plans/{id}/export",
         "Redacted advisory plan export (text)",
     ),
+    (
+        "POST",
+        "/api/push-plans",
+        "Create hash-pinned push plan (render|remediation source)",
+    ),
+    ("GET", "/api/push-plans", "List push plans (?state=)"),
+    (
+        "GET",
+        "/api/push-plans/{id}",
+        "Push plan detail: targets, timeline, hashes, rollback labels",
+    ),
+    (
+        "GET",
+        "/api/push-plans/{id}/manifest",
+        "Versioned RunForge handoff manifest(s)",
+    ),
+    (
+        "POST",
+        "/api/push-plans/{id}/simulate",
+        "Dry-run simulation diff+validation (no device contact)",
+    ),
+    (
+        "POST",
+        "/api/push-plans/{id}/request-approval",
+        "draft/simulation -> awaiting_approval",
+    ),
+    (
+        "POST",
+        "/api/push-plans/{id}/approve",
+        "Approve (approver|admin, SoD, simulated-capability ack)",
+    ),
+    (
+        "POST",
+        "/api/push-plans/{id}/reject",
+        "Reject back to draft (approver|admin)",
+    ),
+    ("POST", "/api/push-plans/{id}/cancel", "Invalidate plan"),
+    (
+        "POST",
+        "/api/push-plans/{id}/submit",
+        "Submit wave to RunForge (pre-push hash re-verify first)",
+    ),
+    (
+        "POST",
+        "/api/push-plans/{id}/poll",
+        "Poll RunForge, post-check collect, wave gating/abort",
+    ),
+    (
+        "POST",
+        "/api/push-plans/{id}/rollback",
+        "Create hash-pinned rollback plan (secret-transfer ack)",
+    ),
+    (
+        "GET",
+        "/api/executions",
+        "Execution history (?plan_id=&device_id=&status=&actor=)",
+    ),
     ("GET", "/api/audit", "Audit log with actor"),
 ];
 
@@ -3500,7 +5244,7 @@ fn openapi() -> Value {
     }
     json!({"openapi": "3.0.3",
         "info": {"title": "ForgeCTM API", "version": env!("CARGO_PKG_VERSION"),
-                 "description": "M3 templates+render+read-only collection+encrypted backup+drift+compliance+advisory remediation. Auth on every route except login. GUI is only an API client; same API in serve and serve --no-ui."},
+                 "description": "M4 templates+render+read-only collection+encrypted backup+drift+compliance+advisory remediation+push plans via RunForge (never direct push). Auth on every route except login. GUI is only an API client; same API in serve and serve --no-ui."},
         "paths": paths,
         "components": {"securitySchemes": {"bearerAuth":
             {"type": "http", "scheme": "bearer", "description": "Session token from /api/auth/login or API token"}}}})
@@ -3517,7 +5261,7 @@ async fn docs_ep() -> Response {
             "<tr><td><b>{m}</b></td><td><code>{p}</code></td><td>{s}</td></tr>"
         ));
     }
-    Html(format!("<!doctype html><title>ForgeCTM API</title><style>body{{font-family:system-ui;margin:24px}}table{{border-collapse:collapse}}td{{padding:6px 10px;border-bottom:1px solid #ddd}}</style><h1>ForgeCTM API (M3)</h1><p>Auth: <code>Authorization: Bearer &lt;token&gt;</code> on every route except login. Spec: <code>/api/openapi.json</code></p><table>{rows}</table>")).into_response()
+    Html(format!("<!doctype html><title>ForgeCTM API</title><style>body{{font-family:system-ui;margin:24px}}table{{border-collapse:collapse}}td{{padding:6px 10px;border-bottom:1px solid #ddd}}</style><h1>ForgeCTM API (M4)</h1><p>Auth: <code>Authorization: Bearer &lt;token&gt;</code> on every route except login. Spec: <code>/api/openapi.json</code></p><table>{rows}</table>")).into_response()
 }
 
 async fn gui_root(State(st): State<AppState>) -> Response {
@@ -3607,6 +5351,24 @@ fn router(state: AppState) -> Router {
         )
         .route("/api/remediation-plans/:id", get(get_plan))
         .route("/api/remediation-plans/:id/export", get(export_plan))
+        .route(
+            "/api/push-plans",
+            get(list_push_plans).post(create_push_plan_ep),
+        )
+        .route("/api/push-plans/:id", get(get_push_plan))
+        .route("/api/push-plans/:id/manifest", get(get_push_manifest))
+        .route("/api/push-plans/:id/simulate", post(simulate_push_plan))
+        .route(
+            "/api/push-plans/:id/request-approval",
+            post(request_approval_ep),
+        )
+        .route("/api/push-plans/:id/approve", post(approve_push_plan))
+        .route("/api/push-plans/:id/reject", post(reject_push_plan))
+        .route("/api/push-plans/:id/cancel", post(cancel_push_plan))
+        .route("/api/push-plans/:id/submit", post(submit_push_plan))
+        .route("/api/push-plans/:id/poll", post(poll_push_plan))
+        .route("/api/push-plans/:id/rollback", post(rollback_push_plan))
+        .route("/api/executions", get(list_executions))
         .route("/api/audit", get(list_audit))
         .layer(middleware::from_fn_with_state(state.clone(), auth_mw));
     Router::new()
@@ -3618,7 +5380,7 @@ fn router(state: AppState) -> Router {
 
 fn admin_cli(args: &[String]) -> i32 {
     if args.first().map(|s| s.as_str()) != Some("create-user") {
-        eprintln!("usage: forgectm admin create-user --data-dir D --username U --password P --role admin|operator|viewer");
+        eprintln!("usage: forgectm admin create-user --data-dir D --username U --password P --role admin|operator|approver|viewer");
         return 2;
     }
     let data_dir =
@@ -3661,7 +5423,7 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("version") | Some("--version") => {
-            println!("forgectm {} (M3)", env!("CARGO_PKG_VERSION"));
+            println!("forgectm {} (M4)", env!("CARGO_PKG_VERSION"));
         }
         Some("admin") => std::process::exit(admin_cli(&args[2..])),
         Some("fake-device") => {
@@ -3684,6 +5446,7 @@ async fn main() {
                     .or_else(|| std::env::var("FORGECTM_FAKE_PASSWORD").ok())
                     .unwrap_or_else(|| "fake-password".into()),
                 config,
+                config_file: arg(&args, "--config-file"),
                 mode: arg(&args, "--mode").unwrap_or_else(|| "ok".into()),
                 delay_secs: arg(&args, "--delay-secs")
                     .and_then(|v| v.parse().ok())
@@ -3758,7 +5521,7 @@ async fn main() {
                 .await
                 .expect("bind failed");
             eprintln!(
-                "[forgectm] M3 {} listening on http://{bind}:{port} data={} auth=required",
+                "[forgectm] M4 {} listening on http://{bind}:{port} data={} auth=required",
                 if ui_enabled {
                     "GUI+API"
                 } else {

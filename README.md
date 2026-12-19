@@ -1,7 +1,7 @@
 # ForgeCTM — Configuration Template Management
 
 Owner: Deepak Singh · Contributor: Muse (agent)
-License: Apache-2.0 · Status: **M3 built** (plan v2, 3/3 agreed
+License: Apache-2.0 · Status: **M4 built** (plan v2, 3/3 agreed
 Muse + Qwen4-Max + ChatGPT; POC approved as final UI direction)
 
 ForgeCTM is the missing middle layer between a Source of Truth and
@@ -22,7 +22,7 @@ It does not replace NetBox/Nautobot (data) or Semaphore/AWX
 (execution). Like the rest of the family: **one Rust binary +
 SQLite, with GUI or without GUI, full API either way.**
 
-## What M1+M2+M3 do (this release)
+## What M1+M2+M3+M4 do (this release)
 
 - Templates: create/edit with **versioning**, Jinja2-compatible
   rendering (minijinja, documented subset — see
@@ -100,11 +100,11 @@ SQLite, with GUI or without GUI, full API either way.**
 |---|---|---|
 | M1 | Templates, variables, render, diff | built |
 | M2 | Read-only collection, encrypted backup, drift | built |
-| M3 | Compliance rules, advisory remediation | **this release** |
-| M4 | Push via RunForge, approval, rollback | not built |
+| M3 | Compliance rules, advisory remediation | built |
+| M4 | Push via RunForge, approval, rollback | **this release** |
 | M5 | Day-0 ZTP | not built |
 
-GUI nav items for M4–M5 show honest placeholders, never fake data.
+GUI nav item for M5 (ZTP) shows an honest placeholder, never fake data.
 
 ## Run it (simple steps)
 
@@ -156,7 +156,7 @@ curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/render \
   -d '{"template_id":1,"device_id":1}'
 ```
 
-68 API routes (see `/api/docs`). Unauthenticated API = 401.
+81 API routes (see `/api/docs`). Unauthenticated API = 401.
 
 ```bash
 # enable + collect (M2)
@@ -177,7 +177,7 @@ curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/remediation-pl
 
 ## Honest labels
 
-- **Implemented + tested (M1+M2+M3):** both serve modes, auth/RBAC,
+- **Implemented + tested (M1+M2+M3+M4):** both serve modes, auth/RBAC,
   template CRUD+versioning, layered variables, selectors,
   minijinja render + ipaddr filters, secret-ref redaction/rejection,
   validation, capability matrix + loud check, diff redaction,
@@ -190,11 +190,22 @@ curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/remediation-pl
   redacted search; M3 rule types x EOS/IOS-XE/Junos fixtures,
   UNKNOWN matrix (masked/stale/uncollected/unsupported), waivers
   incl. expiry, advisory plan safety (no secret lines, no
-  execution route), evaluation-after-collection. Evidence: corpus
-  parity + M2/M3 tests + all three E2E scripts (below).
+  execution route), evaluation-after-collection; M4 push-plan
+  lifecycle/SoD/simulated-ack, hash-pinned manifest + encrypted
+  artifact + expiry/crypto-shred, pre-push hash re-verify
+  invalidation, waves + abort threshold, post-check verification,
+  rollback plan flow, RunForge-unconfigured loud state, no
+  direct-push route — all against fake-device +
+  `scripts/fake_runforge.py` fixtures. Evidence: corpus parity +
+  M2/M3/M4 tests + all four E2E scripts (below).
 - **Simulated / reference-only:** secret resolution (no live vault;
-  `vault://` refs fail loudly), ForgeSoT/RunForge integration
-  (import JSON only), vendor parsers are **fixture-tested only**
+  `vault://` refs fail loudly; executor resolves refs at apply
+  time), ForgeSoT integration (import JSON only), RunForge
+  integration (**fixture-tested only** against
+  `scripts/fake_runforge.py` implementing the handoff contract on
+  RunForge's real route shapes — not yet tested against a real
+  RunForge or a real executor template; http only, https needs a
+  TLS-terminating local proxy), vendor parsers **fixture-tested only**
   (`simulated_fixture_tested`), capability states migrated
   `generated`/`partial`/`unsupported` — **none device-verified**.
 - **Untested:** real/lab devices (no device access in build env —
@@ -207,11 +218,12 @@ curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/remediation-pl
 ## Test it yourself
 
 ```bash
-cargo test                      # corpus parity gate + M2/M3 unit/fake-SSH tests
+cargo test                      # corpus parity gate + M2/M3/M4 unit/fake-SSH tests
 cargo build --release
 python3 scripts/e2e.py          # M1: boots GUI + --no-ui, full API flow
 python3 scripts/e2e_m2.py       # M2: fake device, collect/backup/drift/search
 python3 scripts/e2e_m3.py       # M3: rules/waivers/advisory plans, both modes
+python3 scripts/e2e_m4.py       # M4: push plans, fake RunForge, waves/rollback
 python3 scripts/hooks/check.py --staged   # credential/include audit
 ```
 
@@ -222,7 +234,9 @@ python3 scripts/hooks/check.py --staged   # credential/include audit
 `src/crypto.rs` AES-256-GCM backup encryption ·
 `src/normalize.rs` masking/normalization/drift ·
 `src/compliance.rs` rules/evaluation/waivers logic/advisory remediation ·
+`src/push.rs` plan binding/lifecycle/waves/SoD logic ·
 `src/capability.rs` + `data/capability-matrix.json` migrated matrix ·
 `src/ui.rs` embedded GUI (no CDN) · `src/db.rs` SQLite ·
-`tests/corpus_parity.rs` M1 corpus · `tests/m2.rs` + `tests/m3.rs` ·
-`scripts/e2e.py` + `scripts/e2e_m2.py` + `scripts/e2e_m3.py` · `CHANGELOG.md`
+`tests/corpus_parity.rs` M1 corpus · `tests/m2.rs` + `tests/m3.rs` + `tests/m4.rs` ·
+`scripts/e2e.py` + `scripts/e2e_m2.py` + `scripts/e2e_m3.py` + `scripts/e2e_m4.py` ·
+`scripts/fake_runforge.py` executor fixture · `docs/RUNFORGE-HANDOFF.md` · `CHANGELOG.md`

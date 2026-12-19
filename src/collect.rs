@@ -375,6 +375,9 @@ pub struct FakeDeviceOptions {
     pub username: String,
     pub password: String,
     pub config: String,
+    /// If set, re-read per exec so executor fixtures can simulate
+    /// config change between collections (M4 post-check).
+    pub config_file: Option<String>,
     pub mode: String, // ok | auth-fail | slow
     pub delay_secs: u64,
 }
@@ -442,7 +445,11 @@ impl russh::server::Handler for FakeServer {
         if self.opts.mode == "slow" {
             tokio::time::sleep(Duration::from_secs(self.opts.delay_secs)).await;
         }
-        session.data(channel, russh::CryptoVec::from(self.opts.config.clone()))?;
+        let config_text = match &self.opts.config_file {
+            Some(f) => std::fs::read_to_string(f).unwrap_or_else(|_| self.opts.config.clone()),
+            None => self.opts.config.clone(),
+        };
+        session.data(channel, russh::CryptoVec::from(config_text))?;
         session.exit_status_request(channel, 0)?;
         session.eof(channel)?;
         session.close(channel)?;

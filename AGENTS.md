@@ -14,7 +14,7 @@ POC approved as final UI direction. Milestones are owner-gated.
 - M1 = templates + layered variables + render preview + diff (built).
   M2 = read-only collection + encrypted backup + drift (built).
   M3 = compliance rules + advisory remediation (built).
-  M4 push via RunForge, M5 ZTP — do not start a milestone early.
+  M4 = push plans via RunForge (built). M5 ZTP — do not start early.
 
 ## Hard rules
 1. **API-first, with/without GUI.** Every GUI capability exists in
@@ -49,8 +49,9 @@ POC approved as final UI direction. Milestones are owner-gated.
    derivatives only, operator+ for content. Retention never prunes
    pinned/latest.
 9. **Tests before done.** `cargo test` (corpus parity gate +
-   `tests/m2.rs` + `tests/m3.rs`) + `python3 scripts/e2e.py` +
-   `python3 scripts/e2e_m2.py` + `python3 scripts/e2e_m3.py` both
+   `tests/m2.rs` + `tests/m3.rs` + `tests/m4.rs`) + `python3 scripts/e2e.py` +
+   `python3 scripts/e2e_m2.py` + `python3 scripts/e2e_m3.py` +
+   `python3 scripts/e2e_m4.py` both
    modes before calling anything complete. Honest verified/simulated labels in README. Real-device
    claims need lab packet capture first.
 10. **Embedded files in Docker COPY set.** `include_str!` files
@@ -60,7 +61,13 @@ POC approved as final UI direction. Milestones are owner-gated.
     only is the explicit exception). Waivers always expire.
     Remediation is advisory-only: no execution endpoint, secret/
     masked lines never emitted, only round-trip-safe lines generated.
-12. **Hooks.** `python3 scripts/hooks/check.py --staged` before
+12. **Push (M4).** RunForge is the only executor; never add a
+    direct device-write path. Approval binds to plan/manifest hash;
+    artifact byte-identical, TTL + crypto-shred; pre-push device
+    hash re-verify; SoD + simulated-capability ack; completed only
+    after post-check verification. Handoff contract:
+    docs/RUNFORGE-HANDOFF.md.
+13. **Hooks.** `python3 scripts/hooks/check.py --staged` before
    committing (`git config core.hooksPath scripts/hooks`). Never
    bypass it to land a secret — remove the secret.
 

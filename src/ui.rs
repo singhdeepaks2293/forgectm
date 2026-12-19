@@ -1,9 +1,10 @@
-//! Embedded GUI (no CDN). M3 screens; M4-M5 nav shows honest
-//! placeholders. GUI is only an API client — every action is /api/*.
+//! Embedded GUI (no CDN). M4 screens (push plans + executions via
+//! RunForge); M5 ZTP nav shows an honest placeholder. GUI is only an
+//! API client — every action is /api/*. Approval != execution != verified.
 
 pub const INDEX_HTML: &str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ForgeCTM — Configuration Template Management (M3)</title>
+<title>ForgeCTM — Configuration Template Management (M4)</title>
 <style>
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,Segoe UI,Arial,sans-serif;background:#f4f6f9;color:#16202e}
 .app{display:flex;min-height:100vh}.side{width:232px;background:#101b2a;color:#dbe6f3;padding:16px 12px;flex:none}
@@ -35,11 +36,13 @@ label{font-size:12px;font-weight:700;color:#475569}.grid2{display:grid;grid-temp
 .flow{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.box{flex:1;min-width:140px;background:#f8fafc;border:1.5px solid #cbd5e1;border-radius:11px;padding:11px;text-align:center}
 .box.hot{border-color:#ff7a1a;background:#fff7ed}.box b{display:block}.box span{font-size:11.5px;color:#64748b}.arr{align-self:center;color:#ff7a1a;font-weight:800;font-size:19px}
 .note{background:#fff7ed;border:1px solid #fed7aa;border-radius:10px;padding:11px 13px;font-size:13px;margin:10px 0}
+.banner-bad{background:#fef2f2;border-color:#fecaca}.banner-sim{background:#f5f3ff;border-color:#ddd6fe}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0;align-items:center}a{color:#c2410c}
 #login{max-width:380px;margin:9vh auto}
 </style></head><body>
 <div id="login" class="panel" style="display:none">
   <div class="logo" style="color:#16202e">Forge<span style="color:#ff7a1a">CTM</span></div>
-  <p class="muted">M3 — templates, collection, backup, drift, compliance, advisory remediation. Sign in (API auth required; open ≠ unauthenticated).</p>
+  <p class="muted">M4 — templates, collection, backup, drift, compliance, advisory remediation, push plans via RunForge (approval ≠ execution ≠ verified). Sign in (API auth required; open ≠ unauthenticated).</p>
   <label>Username</label><input id="lu" value="admin">
   <label>Password</label><input id="lp" type="password">
   <button class="btn" onclick="login()">Sign in</button> <span id="lerr" class="muted"></span>
@@ -48,7 +51,7 @@ label{font-size:12px;font-weight:700;color:#475569}.grid2{display:grid;grid-temp
 <div class="app" id="app" style="display:none">
 <aside class="side">
   <div class="logo">Forge<span>CTM</span></div>
-  <div class="sub">Configuration Template Management<br>M3 · templates · collection · backup · drift · compliance<br>serve = GUI+API · serve --no-ui = API only</div>
+  <div class="sub">Configuration Template Management<br>M4 · templates · collection · backup · drift · compliance · push via RunForge<br>serve = GUI+API · serve --no-ui = API only</div>
   <nav class="nav" id="nav"></nav>
   <div class="sub" style="margin-top:16px" id="who"></div>
   <button class="btn2" onclick="logout()">Sign out</button>
@@ -69,8 +72,10 @@ label{font-size:12px;font-weight:700;color:#475569}.grid2{display:grid;grid-temp
   <section class="page" id="p-compliance"></section>
   <section class="page" id="p-remediation"></section>
   <section class="page" id="p-backups"></section>
+  <section class="page" id="p-pushplans"></section>
+  <section class="page" id="p-executions"></section>
   <section class="page" id="p-placeholder"></section>
-  <p class="muted">ForgeCTM M3 · read-only collection (default-off) · encrypted backups · compliance UNKNOWN never PASS · remediation advisory only, never executed</p>
+  <p class="muted">ForgeCTM M4 · read-only collection (default-off) · encrypted backups · compliance UNKNOWN never PASS · remediation advisory until an approved push plan · push only via RunForge, never direct SSH · approval ≠ execution ≠ verified</p>
 </main></div>
 <script>
 let token=localStorage.getItem('fctm_token')||'';
@@ -82,25 +87,33 @@ async function login(){try{const j=await fetch('/api/auth/login',{method:'POST',
  if(!j.token) throw j; token=j.token;localStorage.setItem('fctm_token',token);boot();
  if(j.must_change_password) alert('Default password in use — change it in Settings & Auth.')}catch(e){$('lerr').textContent=e.error||'login failed'}}
 function logout(){token='';localStorage.removeItem('fctm_token');location.reload()}
-const NAV=[['Operations',[['overview','Overview'],['devices','Devices'],['drift','Drift'],['placeholder:Executions:M4','Executions','M4']]],
-['Configuration',[['templates','Templates'],['render','Render Preview'],['variables','Variables'],['backups','Backups'],['placeholder:Push Plans:M4','Push Plans','M4']]],
+const NAV=[['Operations',[['overview','Overview'],['devices','Devices'],['drift','Drift'],['executions','Executions']]],
+['Configuration',[['templates','Templates'],['render','Render Preview'],['variables','Variables'],['backups','Backups'],['pushplans','Push Plans']]],
 ['Assurance',[['compliance','Compliance'],['remediation','Remediation Plans'],['capability','Capability Matrix']]],
 ['Provisioning',[['placeholder:Day-0 ZTP:M5','Day-0 ZTP','M5']]],
 ['Platform',[['api','API Explorer'],['audit','Audit'],['settings','Settings & Auth']]]];
 let current='overview';
+const TITLES={pushplans:'Push Plans',executions:'Executions',api:'API Explorer',render:'Render Preview',capability:'Capability Matrix',remediation:'Remediation Plans',settings:'Settings & Auth'};
 function buildNav(){$('nav').innerHTML=NAV.map(([g,items])=>`<div class="grp">${g}</div>`+items.map(([p,label,m])=>
  `<button data-p="${p}" class="${p===current?'on':''}" onclick="go('${p}')">${label}${m?`<span class="m">${m}</span>`:''}</button>`).join('')).join('')}
 async function strip(){try{const h=await api('/api/health');
  const dc=Object.fromEntries((h.drift_latest_by_state||[]).map(r=>[r.state,r.n]));
- $('strip').innerHTML=`<span>API <b class="ok">● ok</b></span><span>DB <b>sqlite-wal</b></span><span>Mode <b>${esc(h.mode)}</b></span><span>Devices <b>${h.devices}</b></span><span>Collection on <b>${h.collection_enabled_devices}</b></span><span>Backups <b>${h.backups}</b></span><span>Drift <b class="warn">${dc.DRIFT||0}</b></span><span>UNKNOWN <b class="unk">${(dc.UNKNOWN||0)+(dc.STALE||0)+(dc.UNSUPPORTED||0)}</b></span><span>Backup key <b class="${h.backup_key_configured?'ok':'warn'}">${h.backup_key_configured?'configured':'MISSING'}</b></span><span>Compliance PASS <b class="ok">${(h.compliance_latest_by_effective_state||{}).PASS||0}</b> FAIL <b class="warn">${(h.compliance_latest_by_effective_state||{}).FAIL||0}</b> UNKNOWN <b class="unk">${((h.compliance_latest_by_effective_state||{}).UNKNOWN||0)+((h.compliance_latest_by_effective_state||{}).STALE||0)+((h.compliance_latest_by_effective_state||{}).UNSUPPORTED||0)}</b> WAIVED <b>${(h.compliance_latest_by_effective_state||{}).WAIVED||0}</b></span>`}catch(e){$('strip').textContent='status unavailable: '+(e.error||e.status)}}
+ $('strip').innerHTML=`<span>API <b class="ok">● ok</b></span><span>DB <b>sqlite-wal</b></span><span>Mode <b>${esc(h.mode)}</b></span><span>Devices <b>${h.devices}</b></span><span>Collection on <b>${h.collection_enabled_devices}</b></span><span>Backups <b>${h.backups}</b></span><span>Drift <b class="warn">${dc.DRIFT||0}</b></span><span>UNKNOWN <b class="unk">${(dc.UNKNOWN||0)+(dc.STALE||0)+(dc.UNSUPPORTED||0)}</b></span><span>Backup key <b class="${h.backup_key_configured?'ok':'warn'}">${h.backup_key_configured?'configured':'MISSING'}</b></span><span>Compliance PASS <b class="ok">${(h.compliance_latest_by_effective_state||{}).PASS||0}</b> FAIL <b class="warn">${(h.compliance_latest_by_effective_state||{}).FAIL||0}</b> UNKNOWN <b class="unk">${((h.compliance_latest_by_effective_state||{}).UNKNOWN||0)+((h.compliance_latest_by_effective_state||{}).STALE||0)+((h.compliance_latest_by_effective_state||{}).UNSUPPORTED||0)}</b> WAIVED <b>${(h.compliance_latest_by_effective_state||{}).WAIVED||0}</b></span><span>Pending approvals <b class="${h.pending_approvals?'warn':''}">${h.pending_approvals??'—'}</b></span><span>Active executions <b>${h.active_executions??'—'}</b></span><span>RunForge <b class="${h.runforge_configured===true?'ok':h.runforge_configured===false?'warn':'unk'}">${h.runforge_configured===true?'configured':h.runforge_configured===false?'NOT configured':'unknown'}</b></span>`}catch(e){$('strip').textContent='status unavailable: '+(e.error||e.status)}}
 async function go(p){current=p;buildNav();document.querySelectorAll('.page').forEach(e=>e.classList.remove('on'));strip();
  if(p.startsWith('placeholder:')){const[,name,m]=p.split(':');$('title').textContent=name;
-  $('subtitle').textContent='Honest placeholder — not implemented in M3.';
+  $('subtitle').textContent='Honest placeholder — not implemented in M4.';
   $('p-placeholder').classList.add('on');
-  $('p-placeholder').innerHTML=`<div class="panel"><h2>${esc(name)} — ${esc(m)}</h2><p>This arrives in milestone ${esc(m)} (owner-gated). M3 does templates, read-only collection, encrypted backup, drift, compliance and advisory remediation only: no push or ZTP yet. Nothing here is fake data presented as real.</p></div>`;return}
- $('p-'+p).classList.add('on');$('title').textContent=p[0].toUpperCase()+p.slice(1);
+  $('p-placeholder').innerHTML=`<div class="panel"><h2>${esc(name)} — ${esc(m)}</h2><p>This arrives in milestone ${esc(m)} (owner-gated). M4 does templates, read-only collection, encrypted backup, drift, compliance, advisory remediation and push via RunForge only: no ZTP yet. Nothing here is fake data presented as real.</p></div>`;return}
+ $('p-'+p).classList.add('on');$('title').textContent=TITLES[p]||(p[0].toUpperCase()+p.slice(1));
  try{await PAGES[p]()}catch(e){$('p-'+p).innerHTML=`<div class="panel"><span class="badge b-bad">ERROR ${e.status||''}</span> ${esc(e.error||JSON.stringify(e))}</div>`}}
 const badgeState=s=>({device_verified:'b-ok',generated:'b-sim',partial:'b-warn',unsupported:'b-bad',unknown:'b-unk'}[s]||'b-unk');
+const fmtTime=v=>{if(v===null||v===undefined||v==='')return '—';const n=(typeof v==='number'||/^\d+$/.test(String(v)))?Number(v)*1000:Date.parse(v);return isNaN(n)?esc(v):new Date(n).toLocaleString()};
+const shortHash=v=>v?esc(String(v).slice(0,16))+'…':'—';
+const detailText=v=>v===null||v===undefined?'':typeof v==='string'?v:JSON.stringify(v);
+const planBadge=s=>({approved:'b-ok',completed:'b-ok',succeeded:'b-ok',success:'b-ok',verified:'b-ok',rejected:'b-bad',failed:'b-bad',error:'b-bad',cancelled:'b-unk',canceled:'b-unk',expired:'b-unk',rolled_back:'b-warn',partially_failed:'b-warn',partial:'b-warn',pending_approval:'b-warn',awaiting_approval:'b-warn',approval_requested:'b-warn',pending:'b-warn',running:'b-info',executing:'b-info',submitted:'b-info',in_progress:'b-info',simulated:'b-sim',draft:'b-unk'}[String(s||'').toLowerCase()]||'b-unk');
+const capBadge=s=>{const k=String(s||'').toLowerCase();return k.includes('simulat')||k.includes('fixture')?'b-sim':k.includes('device_verified')?'b-ok':k.includes('unsupported')?'b-bad':k.includes('partial')||k.includes('generated')?'b-warn':'b-unk'};
+const waveCount=p=>p.wave_count??((p.targets||[]).length?new Set((p.targets||[]).map(t=>t.wave??0)).size:'—');
+const targetCount=p=>p.target_count??((p.targets||[]).length||'—');
 const PAGES={
 async overview(){$('subtitle').textContent='Middle layer only — ForgeSoT has the data, RunForge runs the push, ForgeCTM owns templates and intended config.';
  const h=await api('/api/health');
@@ -186,17 +199,20 @@ async settings(){$('subtitle').textContent='Auth, tokens, mode.';
 async overview(){$('subtitle').textContent='Middle layer only — ForgeSoT has the data, RunForge runs the push, ForgeCTM owns templates, backup and drift.';
  const h=await api('/api/health');const dc=Object.fromEntries((h.drift_latest_by_state||[]).map(r=>[r.state,r.n]));
  $('p-overview').innerHTML=`<div class="flow"><div class="box"><b>ForgeSoT</b><span>data (import JSON,<br>no live connection yet)</span></div><div class="arr">→</div>
- <div class="box hot"><b>ForgeCTM M3</b><span>templates · render · collection ·<br>backup · drift · compliance</span></div><div class="arr">→</div>
- <div class="box"><b>RunForge</b><span>approval · push · rollback<br>(M4, not in M3)</span></div><div class="arr">→</div>
- <div class="box"><b>Devices</b><span>SSH show commands only,<br>default-off per device</span></div></div>
+ <div class="box hot"><b>ForgeCTM M4</b><span>templates · render · collection · backup ·<br>drift · compliance · push plans</span></div><div class="arr">→</div>
+ <div class="box"><b>RunForge</b><span>executes approved push plans · rollback<br>approval ≠ execution ≠ verified</span></div><div class="arr">→</div>
+ <div class="box"><b>Devices</b><span>SSH show only (default-off);<br>push only via RunForge, never direct</span></div></div>
  ${h.backup_key_configured?'':'<div class="note"><span class="badge b-bad">BACKUP KEY MISSING</span> '+esc(h.backup_key_error||'')+'</div>'}
  <div class="cards"><div class="card"><div class="n">${h.devices}</div><div class="l">Device records</div></div>
  <div class="card"><div class="n">${h.collection_enabled_devices}</div><div class="l">Collection enabled (default-off)</div></div>
  <div class="card"><div class="n">${h.backups}</div><div class="l">Encrypted backups</div></div>
  <div class="card"><div class="n">${dc.DRIFT||0}</div><div class="l">Devices with drift</div></div>
  <div class="card"><div class="n">${(dc.UNKNOWN||0)+(dc.STALE||0)+(dc.UNSUPPORTED||0)}</div><div class="l">UNKNOWN / STALE / UNSUPPORTED — never PASS</div></div>
- <div class="card"><div class="n">${(h.compliance_latest_by_effective_state||{}).FAIL||0} FAIL</div><div class="l">Compliance failures (latest per rule/device); UNKNOWN never PASS</div></div></div>
- <div class="note"><b>M3 scope:</b> M1+M2 plus compliance rules (PASS/FAIL/UNKNOWN/STALE/UNSUPPORTED/WAIVED) and advisory remediation plans — never executed, push is M4 via RunForge. Parsers fixture-tested/simulated, not device-verified.</div>`},
+ <div class="card"><div class="n">${(h.compliance_latest_by_effective_state||{}).FAIL||0} FAIL</div><div class="l">Compliance failures (latest per rule/device); UNKNOWN never PASS</div></div>
+ <div class="card"><div class="n">${h.pending_approvals??'—'}</div><div class="l">Push plans pending approval</div></div>
+ <div class="card"><div class="n">${h.active_executions??'—'}</div><div class="l">Active RunForge executions</div></div>
+ <div class="card"><div class="n">${h.runforge_configured===true?'configured':h.runforge_configured===false?'NOT configured':'unknown'}</div><div class="l">RunForge — push executor (Settings &amp; Auth)</div></div></div>
+ <div class="note"><b>M4 scope:</b> M1–M3 plus push plans executed only via RunForge — simulate → request approval → approve → submit → poll → post-check verify, with rollback. <b>Approval ≠ execution ≠ verified.</b> Remediation stays advisory until it becomes an approved push plan. Capability labels stay honest: simulated_fixture_tested is not device-verified.</div>`},
 async devices(){$('subtitle').textContent='Collection is default-off per device. Click a device for detail, collection config, backups and drift.';
  const j=await api('/api/devices');
  const stBadge=d=>d.collection_enabled?(d.last_collection_status==='ok'?'<span class="badge b-ok">COLLECTED</span>':d.last_collection_status==='failed'?'<span class="badge b-bad">FAILED</span>':'<span class="badge b-warn">ENABLED, NOT COLLECTED</span>'):'<span class="badge b-unk">OFF (default)</span>';
@@ -226,8 +242,8 @@ async backups(){$('subtitle').textContent='AES-256-GCM encrypted, content-addres
  ${j.backups.map(b=>`<tr><td><b>${esc(b.device_name)}</b></td><td>v${b.version}</td><td>${new Date(b.created*1000).toLocaleString()}</td><td>${esc(b.collected_by)}</td><td>${b.masked_regions}</td><td>${b.pinned?'📌':'—'}</td>
  <td><button class="btn2" onclick="viewBackup(${b.id})">View redacted</button> <button class="btn2" onclick="diffBackup(${b.id})">Diff vs prev</button> <button class="btn2" onclick="verifyBackup(${b.id})">Verify restore</button></td></tr>`).join('')||'<tr><td colspan=7 class="muted">No backups yet — enable collection on a device and collect.</td></tr>'}</table>
  <div id="backupOut"></div></div>`},
-async settings(){$('subtitle').textContent='Auth, tokens, collection/backup settings.';
- const me=await api('/api/auth/me');const tk=await api('/api/tokens');const cfg=await api('/api/settings');
+async settings(){$('subtitle').textContent='Auth, tokens, collection/backup, RunForge push settings.';
+ const me=await api('/api/auth/me');const tk=await api('/api/tokens');const cfg=await api('/api/settings');const rf=cfg.runforge||{};const push=cfg.push||{};
  $('p-settings').innerHTML=`<div class="panel"><h2>Signed in</h2><p><b>${esc(me.username)}</b> · role ${esc(me.role)} · via ${esc(me.via)}</p>
  <p class="muted">Modes: <code>forgectm serve</code> GUI+API · <code>forgectm serve --no-ui</code> API only (UI 404). Loopback bind by default; auth on every API route.</p></div>
  <div class="panel"><h2>Collection &amp; backup</h2>
@@ -238,13 +254,23 @@ async settings(){$('subtitle').textContent='Auth, tokens, collection/backup sett
  <label>Retention keep newest N</label><input id="sKeepN" type="number" value="${cfg.retention_keep_n}"></div>
  <div><label>Retention keep days (0=forever)</label><input id="sKeepDays" type="number" value="${cfg.retention_keep_days}"></div></div>
  <button class="btn" onclick="saveSettings()">Save (admin)</button> <span id="sMsg" class="muted"></span></div>
+ <div class="panel"><h2>RunForge push (M4)</h2>
+ <p>RunForge: ${rf.configured?'<span class="badge b-ok">CONFIGURED</span>':'<span class="badge b-warn">NOT CONFIGURED</span> <span class="muted">push plans can be built/approved, but submit needs RunForge</span>'}</p>
+ <p class="muted">ForgeCTM never pushes directly — RunForge executes approved push plans. Store only a <b>token reference</b> here (e.g. <code>env:RUNFORGE_TOKEN</code> / <code>vault://…</code>), never the token value.</p>
+ <div class="grid2"><div>
+ <label>RunForge base URL</label><input id="rfBase" value="${esc(rf.base_url||'')}" placeholder="http://127.0.0.1:…">
+ <label>Project ID</label><input id="rfProject" value="${esc(rf.project_id??'')}">
+ <label>Template ID</label><input id="rfTemplate" value="${esc(rf.template_id??'')}"></div><div>
+ <label>Token ref (never the token value)</label><input id="rfTokenRef" value="${esc(rf.token_ref||'')}" placeholder="env:RUNFORGE_TOKEN">
+ <label>Artifact TTL (secs)</label><input id="pushTtl" type="number" value="${esc(push.artifact_ttl_secs??'')}">
+ <label><input type="checkbox" id="pushSod" ${push.sod_required?'checked':''} style="width:auto"> Separation of duties required for push approval (server-enforced)</label></div></div>
+ <button class="btn" onclick="saveRunForge()">Save RunForge settings (admin)</button> <span id="rfMsg" class="muted"></span></div>
  <div class="grid2"><div class="panel"><h2>Change password</h2>
  <label>Current</label><input id="pwOld" type="password"><label>New (≥8)</label><input id="pwNew" type="password">
  <button class="btn" onclick="changePw()">Change</button> <span id="pwMsg" class="muted"></span></div>
  <div class="panel"><h2>API tokens</h2><table><tr><th>Name</th><th>Created</th><th>Last used</th></tr>
  ${tk.tokens.map(t=>`<tr><td>${esc(t.name)}</td><td>${new Date(t.created*1000).toLocaleString()}</td><td>${t.last_used?new Date(t.last_used*1000).toLocaleString():'never'}</td></tr>`).join('')||'<tr><td colspan=3 class="muted">None</td></tr>'}</table>
- <label>New token name</label><input id="tkName" value="cli"><button class="btn" onclick="makeToken()">Create token</button><div id="tkOut"></div></div></div>`}
-
+ <label>New token name</label><input id="tkName" value="cli"><button class="btn" onclick="makeToken()">Create token</button><div id="tkOut"></div></div></div>`},
 async compliance(){$('subtitle').textContent='PASS / FAIL / UNKNOWN / STALE / UNSUPPORTED / WAIVED — UNKNOWN is never compliant, WAIVED is never PASS.';
  const [rules,results,waivers,devices]=await Promise.all([api('/api/compliance/rules'),api('/api/compliance/results'),api('/api/compliance/waivers'),api('/api/devices')]);
  const c=results.counts_by_effective_state||{};
@@ -282,9 +308,9 @@ async compliance(){$('subtitle').textContent='PASS / FAIL / UNKNOWN / STALE / UN
  <label>Device</label><select id="wDev">${devices.devices.map(d=>`<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select></div><div>
  <label>Reason (required)</label><input id="wReason"><label>Expires in days</label><input id="wDays" type="number" value="30"></div></div>
  <button class="btn" onclick="createWaiver()">Create waiver</button> <span id="wMsg" class="muted"></span></div>`},
-async remediation(){$('subtitle').textContent='ADVISORY ONLY — plans are generated, hashed and exported. Nothing is executed or sent to a device in M3.';
+async remediation(){$('subtitle').textContent='ADVISORY ONLY — plans are generated, hashed and exported. A remediation plan itself executes nothing — execution happens only via an approved Push Plan submitted to RunForge.';
  const [plans,devices]=await Promise.all([api('/api/remediation-plans'),api('/api/devices')]);
- $('p-remediation').innerHTML=`<div class="note"><span class="badge b-warn">ADVISORY ONLY</span> Not executable. Secret/masked lines are never emitted; unverified vendors get guidance, not push lines. Push arrives in M4 via RunForge.</div>
+ $('p-remediation').innerHTML=`<div class="note"><span class="badge b-warn">ADVISORY ONLY</span> Not executable. Secret/masked lines are never emitted; unverified vendors get guidance, not push lines. To execute, build a Push Plan (Configuration → Push Plans) from remediation plans; RunForge runs it after approval.</div>
  <div class="panel"><h2>Generate plan</h2>
  <label>Device</label><select id="rpDev">${devices.devices.map(d=>`<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select>
  <label><input type="checkbox" id="rpDrift" checked style="width:auto"> Include drift</label><br>
@@ -294,7 +320,39 @@ async remediation(){$('subtitle').textContent='ADVISORY ONLY — plans are gener
  ${plans.plans.map(p=>`<tr><td><b>${esc(p.device_name)}</b></td><td>v${p.version}</td><td><code>${esc(p.hash.slice(0,16))}…</code></td>
  <td>${(p.items||[]).length}</td><td>${new Date(p.created*1000).toLocaleString()} by ${esc(p.created_by)}</td>
  <td><button class="btn2" onclick="viewPlan(${p.id})">View</button> <button class="btn2" onclick="exportPlan(${p.id})">Export</button></td></tr>`).join('')||'<tr><td colspan=6 class="muted">No plans yet.</td></tr>'}</table>
- <div id="planOut"></div></div>`}
+ <div id="planOut"></div></div>`},
+async pushplans(){$('subtitle').textContent='Approval workspace — approval ≠ execution ≠ verified. ForgeCTM never pushes directly; RunForge executes.';
+ const j=await api('/api/push-plans');const plans=j.plans||[];
+ $('p-pushplans').innerHTML=`<div class="note"><b>approval ≠ execution ≠ verified.</b> Approving a plan does not run it; submitting to RunForge does not prove the device took it — only the post-check verifies. Capability labels stay honest: <span class="badge b-sim">simulated_fixture_tested</span> is not device-verified.</div>
+ <div class="panel"><h2>Push Plans</h2><table><tr><th>Name</th><th>State</th><th>Source</th><th>Targets</th><th>Waves</th><th>Created by</th><th>Approved by</th><th>Expires</th></tr>
+ ${plans.map(p=>`<tr><td><a href="#" onclick="pushPlanDetail(${Number(p.id)});return false"><b>${esc(p.name)}</b></a><br><span class="muted">#${esc(p.id)}${p.kind?' · '+esc(p.kind):''}</span></td>
+ <td><span class="badge ${planBadge(p.state)}">${esc(p.state)}</span></td><td>${esc(p.source_type)}</td><td>${esc(targetCount(p))}</td><td>${esc(waveCount(p))}</td>
+ <td>${esc(p.created_by||'—')}</td><td>${esc(p.approved_by||'—')}</td><td>${fmtTime(p.expires_at)}</td></tr>`).join('')||'<tr><td colspan=8 class="muted">No push plans yet — create one below.</td></tr>'}</table>
+ <div id="ppDetail"></div></div>
+ <div class="panel"><h2>Create push plan</h2><div class="grid2"><div>
+ <label>Name</label><input id="ppName">
+ <label>Source type</label><select id="ppSource"><option value="render">render</option><option value="remediation">remediation</option></select>
+ <label>Targets — one per line: device_id,render_id (or a JSON array of {"device_id":…,"render_id":…})</label>
+ <textarea id="ppTargets" rows="4" placeholder="1, 10&#10;2, 11"></textarea>
+ <label>Remediation plan IDs (comma-separated, for source=remediation)</label><input id="ppRemed" placeholder="3, 4"></div><div>
+ <label>Wave size (blank = server default)</label><input id="ppWave" type="number" min="1">
+ <label>Abort threshold — count (blank = server default)</label><input id="ppAbortCount" type="number" min="0">
+ <label>Abort threshold — percent (blank = server default)</label><input id="ppAbortPct" type="number" min="0" max="100">
+ <label>Artifact TTL secs (blank = server default)</label><input id="ppTtl" type="number" min="0">
+ <label><input type="checkbox" id="ppAutoRb" style="width:auto"> Auto-rollback on failure</label></div></div>
+ <button class="btn" onclick="createPushPlan()">Create plan</button> <span id="ppMsg" class="muted"></span>
+ <p class="muted">Creating a plan approves nothing and executes nothing — simulate, request approval, approve, then submit to RunForge.</p></div>`},
+async executions(){$('subtitle').textContent='RunForge execution history — an execution record is not a verified device state; check the plan post-check.';
+ $('p-executions').innerHTML=`<div class="note"><b>approval ≠ execution ≠ verified.</b> This is what RunForge ran; whether each device actually took the config is the push plan's post-check state.</div>
+ <div class="panel"><h2>Executions</h2><div class="grid2"><div>
+ <label>Plan ID</label><input id="exPlan" type="number">
+ <label>Device ID</label><input id="exDevice" type="number"></div><div>
+ <label>Status</label><input id="exStatus" placeholder="e.g. running / completed / failed">
+ <label>Actor</label><input id="exActor"></div></div>
+ <div class="actions"><button class="btn" onclick="loadExecutions()">Search</button>
+ <button class="btn2" onclick="clearExecFilters()">Clear filters</button></div>
+ <div id="exOut">loading…</div></div>`;
+ await loadExecutions()}
 
 };
 
@@ -375,6 +433,110 @@ async function doSearch(){try{const j=await api('/api/search?q='+encodeURICompon
  :'<p class="muted">No matches in redacted index.</p>'}catch(e){alert(e.error||JSON.stringify(e))}}
 async function saveSettings(){try{await api('/api/settings','PUT',{staleness_ttl_secs:+$('sTtl').value,retention_keep_n:+$('sKeepN').value,retention_keep_days:+$('sKeepDays').value});
  $('sMsg').textContent='saved ✓'}catch(e){$('sMsg').textContent=e.error||'failed (admin only)'}}
+
+async function createPushPlan(){const msg=$('ppMsg');
+ const num=id=>{const v=$(id).value.trim();return v===''?undefined:Number(v)};
+ try{const name=$('ppName').value.trim();if(!name)throw{error:'name is required'};
+  const source=$('ppSource').value;const raw=$('ppTargets').value.trim();let targets=[];
+  if(raw){if(raw.startsWith('['))targets=JSON.parse(raw).map(t=>({device_id:+t.device_id,render_id:+t.render_id}));
+   else targets=raw.split(/\n+/).map(l=>l.trim()).filter(Boolean).map(l=>{const a=l.split(/[,\s:]+/).filter(Boolean);return{device_id:+a[0],render_id:+a[1]}});
+   if(targets.some(t=>!(t.device_id>0)||!(t.render_id>0)))throw{error:'each target needs a numeric device_id and render_id'}}
+  const remed=$('ppRemed').value.split(/[,\s]+/).filter(Boolean).map(Number);
+  if(remed.some(n=>!(n>0)))throw{error:'remediation plan IDs must be numeric'};
+  if(source==='render'&&!targets.length)throw{error:'source=render needs at least one target (device_id,render_id)'};
+  if(source==='remediation'&&!remed.length)throw{error:'source=remediation needs at least one remediation plan ID'};
+  const body={name,source_type:source,targets,remediation_plan_ids:remed,auto_rollback:$('ppAutoRb').checked};
+  const wave=num('ppWave'),ac=num('ppAbortCount'),ap=num('ppAbortPct'),ttl=num('ppTtl');
+  if(wave!==undefined)body.wave_size=wave;if(ac!==undefined)body.abort_threshold_count=ac;
+  if(ap!==undefined)body.abort_threshold_percent=ap;if(ttl!==undefined)body.artifact_ttl_secs=ttl;
+  msg.textContent='creating…';const p=await api('/api/push-plans','POST',body);strip();
+  await go('pushplans');if(p&&p.id)pushPlanDetail(p.id)}
+ catch(e){msg.textContent=e.error||JSON.stringify(e)}}
+async function openPushPlan(id){await go('pushplans');pushPlanDetail(id)}
+async function pushPlanDetail(id){try{const p=await api('/api/push-plans/'+id);renderPushPlan(p);
+ const el=$('ppDetail');if(el)el.scrollIntoView({behavior:'smooth'})}
+ catch(e){alert(e.error||JSON.stringify(e))}}
+function renderPushPlan(p){const targets=p.targets||[],events=p.events||[],rf=p.runforge||{};
+ const st=String(p.state||'').toLowerCase();
+ const simCap=!!p.simulated_capability_ack_required||targets.some(t=>/simulat|fixture/i.test(String(t.capability_label||'')));
+ const byAction={simulate:['draft','created','simulated'],request:['draft','created','simulated'],
+  approve:['pending_approval','awaiting_approval','approval_requested','pending'],
+  reject:['pending_approval','awaiting_approval','approval_requested','pending'],
+  submit:['approved'],poll:['submitted','running','executing','in_progress','partially_failed','partial'],
+  rollback:['completed','succeeded','success','verified','failed','partially_failed','partial'],
+  cancel:['draft','created','simulated','pending_approval','awaiting_approval','approval_requested','pending','approved']};
+ const known=[...new Set(Object.values(byAction).flat())];
+ const show=a=>!known.includes(st)||byAction[a].includes(st);
+ const sim=p.simulation;
+ const simText=sim===null||sim===undefined||sim===''?'':typeof sim==='string'?sim:
+  (typeof sim.diff==='string'?sim.diff:typeof sim.diff_text==='string'?sim.diff_text:
+  typeof sim.text==='string'?sim.text:JSON.stringify(sim,null,2));
+ $('ppDetail').innerHTML=`<div class="note"><h2>${esc(p.name)} <span class="badge ${planBadge(p.state)}">${esc(p.state)}</span></h2>
+ <p class="muted">#${esc(p.id)} · source ${esc(p.source_type)}${p.kind?' · kind '+esc(p.kind):''} · plan hash <code>${shortHash(p.plan_hash)}</code><br>
+ Created by ${esc(p.created_by||'—')} ${fmtTime(p.created)} · approved by ${esc(p.approved_by||'—')}${p.approval_id?' (approval #'+esc(p.approval_id)+')':''} · expires ${fmtTime(p.expires_at)} · updated ${fmtTime(p.updated)}</p>
+ <div class="note"><b>approval ≠ execution ≠ verified.</b> Approval authorizes; RunForge execution runs it; only each target's post-check verifies the device state.</div>
+ ${simCap?'<div class="note banner-sim"><span class="badge b-sim">SIMULATED CAPABILITY</span> One or more targets are <b>simulated_fixture_tested</b> — fixture-tested, <b>not device-verified</b>. Approving requires acknowledging this below.</div>':''}
+ ${rf.configured===false?'<div class="note banner-bad"><span class="badge b-bad">RUNFORGE NOT CONFIGURED</span> This plan can be simulated and approved, but it cannot be submitted until RunForge is configured in Settings &amp; Auth.</div>':
+   rf.configured===true?'<p class="muted">RunForge: <span class="badge b-ok">CONFIGURED</span>'+(rf.state?' · '+esc(rf.state):'')+'</p>':''}
+ ${!known.includes(st)?'<p class="muted">Unrecognized plan state — showing all actions; the server rejects invalid transitions.</p>':''}
+ <div class="actions">
+ ${show('simulate')?`<button class="btn2" onclick="planAction(${Number(p.id)},'simulate')">Simulate</button>`:''}
+ ${show('request')?`<button class="btn2" onclick="planAction(${Number(p.id)},'request-approval')">Request approval</button>`:''}
+ ${show('approve')?`<button class="btn" onclick="planAction(${Number(p.id)},'approve')">Approve</button>`:''}
+ ${show('reject')?`<button class="btn2" onclick="planAction(${Number(p.id)},'reject')">Reject</button>`:''}
+ ${show('submit')?`<button class="btn" onclick="planAction(${Number(p.id)},'submit')">Submit to RunForge</button>`:''}
+ ${show('poll')?`<button class="btn2" onclick="planAction(${Number(p.id)},'poll')">Poll RunForge</button>`:''}
+ ${show('rollback')?`<button class="btn2" onclick="planAction(${Number(p.id)},'rollback')">Rollback</button>`:''}
+ ${show('cancel')?`<button class="btn2" onclick="planAction(${Number(p.id)},'cancel')">Cancel plan</button>`:''}
+ <button class="btn2" onclick="pushPlanDetail(${Number(p.id)})">Refresh</button>
+ <span id="ppActionMsg" class="muted"></span></div>
+ ${show('approve')?`<label><input type="checkbox" id="ppAckSim" style="width:auto"> I acknowledge the simulated capability (simulated_fixture_tested ≠ device-verified) for this plan</label><br>`:''}
+ ${show('rollback')?`<label><input type="checkbox" id="ppAckRb" style="width:auto"> I acknowledge rollback transfers secret material to RunForge for the restore</label><br>`:''}
+ ${simText?`<h3>Simulation diff</h3><pre>${esc(simText)}</pre>`:''}
+ <h3>Targets</h3><table><tr><th>Device</th><th>Wave</th><th>State</th><th>Artifact hash</th><th>Pre-push backup</th><th>Rollback</th><th>Capability</th><th>RunForge exec</th><th>Post-check</th><th>Error</th></tr>
+ ${targets.map(t=>{const man=t.manifest_summary??t.manifest;return `<tr><td><b>${esc(t.device_name||('#'+t.device_id))}</b><br><span class="muted">#${esc(t.device_id)}</span></td>
+ <td>${esc(t.wave??'—')}</td><td><span class="badge ${planBadge(t.state)}">${esc(t.state||'—')}</span></td>
+ <td><code>${shortHash(t.artifact_hash)}</code>${man?'<br><span class="muted">'+esc(detailText(man).slice(0,160))+'</span>':''}</td>
+ <td><code>${shortHash(t.pre_push_backup_hash)}</code></td>
+ <td>${esc(t.rollback_method||'—')}<br>${t.rollback_supported?'<span class="badge b-ok">supported</span>':'<span class="badge b-bad">NOT supported</span>'}</td>
+ <td><span class="badge ${capBadge(t.capability_label)}">${esc(t.capability_label||'unknown')}</span></td>
+ <td>${esc(t.runforge_execution_id??'—')}</td>
+ <td>${t.post_check_state?`<span class="badge ${planBadge(t.post_check_state)}">${esc(t.post_check_state)}</span>`:'<span class="badge b-unk">not verified</span>'}</td>
+ <td class="muted">${esc(t.error||'')}</td></tr>`}).join('')||'<tr><td colspan=10 class="muted">No targets on this plan.</td></tr>'}</table>
+ <h3>Lifecycle timeline</h3><table><tr><th>When</th><th>Event</th><th>Actor</th><th>Detail</th></tr>
+ ${events.map(e=>`<tr><td>${fmtTime(e.created)}</td><td><b>${esc(e.event)}</b></td><td>${esc(e.actor||'—')}</td><td class="muted">${esc(detailText(e.detail))}</td></tr>`).join('')||'<tr><td colspan=4 class="muted">No events yet.</td></tr>'}</table></div>`}
+async function planAction(id,action){let body={};
+ if(action==='approve')body={acknowledge_simulated_capability:!!($('ppAckSim')&&$('ppAckSim').checked)};
+ if(action==='rollback'){if(!confirm('Request rollback of this plan via RunForge?'))return;
+  body={acknowledge_rollback_secret_transfer:!!($('ppAckRb')&&$('ppAckRb').checked)}}
+ if(action==='reject'&&!confirm('Reject this push plan?'))return;
+ if(action==='cancel'&&!confirm('Cancel this push plan?'))return;
+ if(action==='submit'&&!confirm('Submit this approved plan to RunForge for execution?'))return;
+ const msg=$('ppActionMsg');if(msg)msg.textContent=action+'…';
+ try{await api('/api/push-plans/'+id+'/'+action,'POST',body);strip();
+  await go('pushplans');pushPlanDetail(id)}
+ catch(e){if(msg)msg.innerHTML='<span class="badge b-bad">ERROR '+(e.status||'')+'</span> '+esc(e.error||JSON.stringify(e))}}
+async function loadExecutions(){const q=new URLSearchParams();
+ [['plan_id','exPlan'],['device_id','exDevice'],['status','exStatus'],['actor','exActor']].forEach(([k,id])=>{
+  const v=$(id)&&$(id).value.trim();if(v)q.set(k,v)});
+ try{const j=await api('/api/executions'+(q.toString()?'?'+q.toString():''));
+  const rows=j.executions||[];
+  $('exOut').innerHTML=`<table><tr><th>ID</th><th>Plan</th><th>Device</th><th>Wave</th><th>RunForge exec</th><th>State</th><th>Actor</th><th>Started</th><th>Finished</th><th>Detail</th></tr>
+  ${rows.map(x=>`<tr><td>${esc(x.id)}</td>
+  <td>${x.plan_id!=null?`<a href="#" onclick="openPushPlan(${Number(x.plan_id)});return false">#${esc(x.plan_id)}</a>`:'—'}</td>
+  <td><b>${esc(x.device_name||'—')}</b></td><td>${esc(x.wave??'—')}</td><td>${esc(x.runforge_execution_id??'—')}</td>
+  <td><span class="badge ${planBadge(x.state)}">${esc(x.state||'—')}</span></td><td>${esc(x.actor||'—')}</td>
+  <td>${fmtTime(x.started)}</td><td>${fmtTime(x.finished)}</td>
+  <td class="muted">${esc(detailText(x.detail))}</td></tr>`).join('')||'<tr><td colspan=10 class="muted">No executions match.</td></tr>'}</table>`}
+ catch(e){$('exOut').innerHTML='<div class="note"><span class="badge b-bad">ERROR '+(e.status||'')+'</span> '+esc(e.error||JSON.stringify(e))+'</div>'}}
+function clearExecFilters(){['exPlan','exDevice','exStatus','exActor'].forEach(id=>{if($(id))$(id).value=''});loadExecutions()}
+async function saveRunForge(){const idVal=v=>/^\d+$/.test(v)?Number(v):v;
+ const body={runforge_base_url:$('rfBase').value.trim(),runforge_project_id:idVal($('rfProject').value.trim()),
+  runforge_template_id:idVal($('rfTemplate').value.trim()),runforge_token_ref:$('rfTokenRef').value.trim(),
+  push_sod_required:$('pushSod').checked};
+ const ttl=$('pushTtl').value.trim();if(ttl!=='')body.push_artifact_ttl_secs=Number(ttl);
+ try{await api('/api/settings','PUT',body);$('rfMsg').textContent='saved ✓';strip()}
+ catch(e){$('rfMsg').textContent=e.error||'failed (admin only)'}}
 
 async function addDevice(){try{await api('/api/devices','POST',{name:$('dName').value,site:$('dSite').value,country:$('dCountry').value,role:$('dRole').value,vendor:$('dVendor').value,os_family:$('dOs').value,mgmt_ip:$('dIp').value,tags:$('dTags').value.split(',').map(s=>s.trim()).filter(Boolean)});go('devices')}catch(e){alert(e.error||JSON.stringify(e))}}
 async function createTpl(){try{await api('/api/templates','POST',{name:$('tName').value,vendor:$('tVendor').value,os_family:$('tOs').value,selector:JSON.parse($('tSel').value||'{}'),features:$('tFeat').value.split(',').map(s=>s.trim()).filter(Boolean),body:$('tBody').value});go('templates')}catch(e){$('tMsg').textContent=(e.error||'')+' '+JSON.stringify(e.issues||'')}}

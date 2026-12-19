@@ -251,6 +251,7 @@ async fn start_fake(mode: &str, delay: u64) -> u16 {
         username: "readonly".into(),
         password: "example-lab-password".into(),
         config: EOS.to_string(),
+        config_file: None,
         mode: mode.into(),
         delay_secs: delay,
     };

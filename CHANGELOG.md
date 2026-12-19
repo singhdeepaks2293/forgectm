@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.4.0 — M4: push plans via RunForge (2026-12-19)
+
+- Hash-pinned push plans from stored renders or advisory
+  remediation plans (round-trip-safe lines only): template/version,
+  variable snapshot (secret refs+versions), device + SoT revision,
+  pre-push backup hash, capability + execution/rollback method
+  pinned per target in a versioned manifest
+  (docs/RUNFORGE-HANDOFF.md + docs/push-manifest.schema.json).
+- Encrypted immutable artifacts (per-object AES-256-GCM DEK wrapped
+  by backup key), TTL expiry invalidates + crypto-shreds, no
+  re-render after approval. Push artifacts carry secret refs only
+  (executor resolves); rollback artifacts are raw backup = secret
+  material, explicit acknowledgement required.
+- Lifecycle draft/simulation/awaiting_approval/approved/submitted/
+  executing/verifying/completed/failed/verification_required/
+  invalidated/expired/rolled_back; illegal transitions rejected.
+  Approver/admin approves, SoD default on, simulated-capability
+  acknowledgement required (nothing device-verified yet).
+- RunForge handoff on its real routes
+  (POST /api/projects/{pid}/templates/{tid}/run, GET /api/runs/{id},
+  Bearer token by env:/file: ref, idempotency key = manifest hash).
+  Pre-submit read-only re-collection must match pinned backup hash
+  or plan invalidates. Unconfigured/unreachable RunForge = loud,
+  approved-not-submitted, never fake execution. http only in M4.
+- Waves gated on post-check verification, abort count/percent
+  thresholds, per-device push-window collection suspension,
+  post-check drift/compliance/hash verification (ack != verified),
+  execution history + audit correlation (plan/approval/RunForge
+  execution/device/post-check).
+- Rollback as a new hash-pinned plan via RunForge, capability-gated
+  method stated pre-approval; parent marked rolled_back on verified
+  completion. Auto-rollback flag recorded, default off.
+- GUI Push Plans approval workspace + Executions history + RunForge
+  settings; 81 API routes. fake-device fixture re-reads config file
+  per exec so executor-applied changes are collectable.
+- Honest labels: simulated_fixture_tested (fake-device +
+  scripts/fake_runforge.py); real RunForge/device + lab capture
+  still owed. No direct SSH push route exists; ZTP is M5.
+
 ## 0.3.0 — M3: compliance rules + advisory remediation (2026-12-18)
 
 - Compliance rules: typed schema (required / forbidden /
