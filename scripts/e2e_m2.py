@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory() as td:
         check("unauthenticated 401", code == 401)
         tok = login(18651)
         code, h = req(18651, "GET", "/api/health", token=tok)
-        check("health milestone + backup key", h["milestone"] in ("M2","M3","M4") and h["backup_key_configured"] is True)
+        check("health milestone + backup key", h["milestone"] in ("M2","M3","M4","M5") and h["backup_key_configured"] is True)
         code, spec = req(18651, "GET", "/api/openapi.json", token=tok)
         check("openapi M2 paths", len(spec["paths"]) >= 38, str(len(spec["paths"])))
 

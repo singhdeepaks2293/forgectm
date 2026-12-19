@@ -1,11 +1,11 @@
-//! ForgeCTM M4 — templates/render, read-only collection, encrypted backup,
+//! ForgeCTM M5 — templates/render, read-only collection, encrypted backup,
 //! drift, compliance, advisory remediation, push plans via RunForge
-//! (never direct SSH push; no ZTP until M5).
+//! (never direct SSH push), Day-0 ZTP enrollment (default-off).
 //! Modes: serve (GUI+API) / serve --no-ui (API only) / admin create-user / version.
 //! Auth on every API route; loopback bind by default; API-first.
 
 use axum::{
-    extract::{Path as AxPath, Query, Request, State},
+    extract::{ConnectInfo, Path as AxPath, Query, Request, State},
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -21,6 +21,7 @@ use forgectm::normalize;
 use forgectm::push;
 use forgectm::render;
 use forgectm::ui;
+use forgectm::ztp;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -34,6 +35,12 @@ struct AppState {
     /// M1 features keep working.
     backup_key: Result<Arc<crypto::BackupKey>, String>,
     in_flight: Arc<std::sync::Mutex<HashSet<i64>>>,
+    /// ZTP sliding-window rate limiter: key "ip:<addr>" / "global".
+    ztp_rate: Arc<std::sync::Mutex<HashMap<String, Vec<i64>>>>,
+    /// True only on the optional HTTPS bootstrap listener.
+    ztp_tls: bool,
+    /// Human-readable ZTP TLS listener status for health/settings.
+    ztp_tls_status: String,
 }
 
 /// Resolve backup key from env; verify against stored key-check so a
@@ -1416,6 +1423,10 @@ fn device_detail(conn: &rusqlite::Connection, id: i64) -> Option<Value> {
     }
     d["compliance"] = json!({"results": comp, "counts_by_effective_state": comp_counts,
         "note": if comp.is_empty() { "not evaluated yet — UNKNOWN, never compliant" } else { "latest per rule; WAIVED is an overlay, never PASS" }});
+    sweep_ztp(conn);
+    d["ztp_enrollment"] = db::rows_to_json(conn,
+        "SELECT id,serial,mac,state,allowlisted,template_id,config_hash,claimed_at,confirmed_by,enrolled_at,rotation_state FROM ztp_enrollments WHERE device_id=?1 ORDER BY id DESC LIMIT 1",
+        &[&id]).into_iter().next().unwrap_or(Value::Null);
     Some(d)
 }
 
@@ -4775,6 +4786,1259 @@ async fn list_executions(
     Json(json!({"executions": rows})).into_response()
 }
 
+// ---------- M5 Day-0 ZTP ----------
+//
+// Trust boundary (plan v2 P0-8): endpoint default-OFF, rate-limited,
+// single-use short-TTL serial-bound token stored hashed only,
+// bootstrap-only config (secret refs, no long-lived secrets),
+// owner-confirm on first claim, enroll-then-rotate. Serial/MAC is
+// enrollment-by-claim, not cryptographic identity. Plain HTTP is
+// refused unless the operator explicitly acknowledges an isolated
+// provisioning network; HTTPS listener is the preferred transport.
+
+fn env_bool(name: &str) -> Option<bool> {
+    std::env::var(name).ok().map(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn ztp_config(st: &AppState, conn: &rusqlite::Connection) -> Value {
+    let enabled_env = env_bool("FORGECTM_ZTP_ENABLED");
+    let enabled = enabled_env.unwrap_or_else(|| setting_i64(conn, "ztp_enabled", 0) == 1);
+    let http_ack = env_bool("FORGECTM_ZTP_HTTP_ACK")
+        .unwrap_or_else(|| setting_i64(conn, "ztp_http_ack_isolated_network", 0) == 1);
+    json!({
+        "enabled": enabled,
+        "enabled_source": if enabled_env.is_some() { "env FORGECTM_ZTP_ENABLED" } else { "settings (default off)" },
+        "http_ack_isolated_network": http_ack,
+        "token_ttl_secs": setting_i64(conn, "ztp_token_ttl_secs", 900),
+        "claim_ttl_secs": setting_i64(conn, "ztp_claim_ttl_secs", 86400),
+        "callback_ttl_secs": setting_i64(conn, "ztp_callback_ttl_secs", 3600),
+        "rate_limit_per_ip_per_min": setting_i64(conn, "ztp_rate_limit_per_ip_per_min", 30),
+        "rate_limit_global_per_min": setting_i64(conn, "ztp_rate_limit_global_per_min", 120),
+        "transport": {
+            "https": st.ztp_tls_status,
+            "http_allowed": http_ack,
+            "warning": "Plain HTTP bootstrap is NOT secure: token+config cross the wire in clear. Use the HTTPS listener (FORGECTM_ZTP_TLS_CERT/KEY) or an isolated provisioning network you explicitly acknowledge. Serial/MAC is enrollment-by-claim, not cryptographic identity.",
+        },
+        "device_routes": ["/ztp/v1/claim", "/ztp/v1/claim/status", "/ztp/v1/config", "/ztp/v1/callback"],
+        "label": "simulated_fixture_tested; no real device/DHCP tested, lab capture owed",
+    })
+}
+
+fn sweep_ztp(conn: &rusqlite::Connection) {
+    let now = db::now();
+    let claim_ttl = setting_i64(conn, "ztp_claim_ttl_secs", 86400);
+    let _ = conn.execute(
+        "UPDATE ztp_enrollments SET state='expired', updated=?1
+         WHERE state='claimed_pending_confirm' AND claimed_at IS NOT NULL AND claimed_at < ?2",
+        rusqlite::params![now, now - claim_ttl],
+    );
+    let _ = conn.execute(
+        "UPDATE ztp_enrollments SET state='expired', updated=?1
+         WHERE state='token_issued' AND token_expires_at IS NOT NULL AND token_expires_at < ?1
+           AND token_used_at IS NULL",
+        rusqlite::params![now],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ztp_attempt(
+    conn: &rusqlite::Connection,
+    enrollment_id: Option<i64>,
+    serial: &str,
+    mac: &str,
+    ip: &str,
+    action: &str,
+    result: &str,
+    alert: bool,
+    detail: &str,
+) {
+    let _ = conn.execute(
+        "INSERT INTO ztp_attempts(enrollment_id,serial,mac,source_ip,action,result,alert,detail,created)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        rusqlite::params![
+            enrollment_id,
+            serial,
+            mac,
+            ip,
+            action,
+            result,
+            alert as i64,
+            detail,
+            db::now()
+        ],
+    );
+    db::audit(
+        conn,
+        &format!("ztp-device:{serial}"),
+        &format!("ztp.{action}"),
+        &format!("ztp:{serial}"),
+        &json!({"result": result, "alert": alert, "source_ip": ip, "detail": detail}),
+    );
+}
+
+fn peer_ip(ci: &Option<ConnectInfo<std::net::SocketAddr>>) -> String {
+    ci.as_ref()
+        .map(|c| c.0.ip().to_string())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// Rate-limit + enabled + transport gate for every device-facing call.
+/// Every refusal is recorded as an attempt (alert where relevant).
+fn ztp_guard(
+    st: &AppState,
+    ip: &str,
+    serial: &str,
+    mac: &str,
+    action: &str,
+) -> Result<(), Response> {
+    let conn = st.db.0.lock().unwrap();
+    let cfg = ztp_config(st, &conn);
+    let now = db::now();
+    let per_ip = cfg["rate_limit_per_ip_per_min"].as_i64().unwrap_or(30);
+    let global = cfg["rate_limit_global_per_min"].as_i64().unwrap_or(120);
+    {
+        let mut map = st.ztp_rate.lock().unwrap();
+        let ip_key = format!("ip:{ip}");
+        let (ok_ip, kept_ip) = ztp::rate_limit_check(
+            map.get(&ip_key).map(|v| v.as_slice()).unwrap_or(&[]),
+            now,
+            60,
+            per_ip,
+        );
+        let (ok_g, kept_g) = ztp::rate_limit_check(
+            map.get("global").map(|v| v.as_slice()).unwrap_or(&[]),
+            now,
+            60,
+            global,
+        );
+        if !ok_ip || !ok_g {
+            map.insert(ip_key, kept_ip);
+            map.insert("global".into(), kept_g);
+            drop(map);
+            ztp_attempt(
+                &conn,
+                None,
+                serial,
+                mac,
+                ip,
+                action,
+                "rate_limited",
+                true,
+                "429: ZTP rate limit exceeded",
+            );
+            let mut resp = err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "ZTP rate limit exceeded; retry later",
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, "60".parse().unwrap());
+            return Err(resp);
+        }
+        let mut v = kept_ip;
+        v.push(now);
+        map.insert(ip_key, v);
+        let mut g = kept_g;
+        g.push(now);
+        map.insert("global".into(), g);
+    }
+    if !cfg["enabled"].as_bool().unwrap_or(false) {
+        ztp_attempt(
+            &conn,
+            None,
+            serial,
+            mac,
+            ip,
+            action,
+            "endpoint_disabled",
+            false,
+            "ZTP endpoint is default-off; enable in Settings or FORGECTM_ZTP_ENABLED=1",
+        );
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ZTP endpoint disabled (default-off); operator must enable it explicitly",
+        ));
+    }
+    if !st.ztp_tls && !cfg["http_ack_isolated_network"].as_bool().unwrap_or(false) {
+        ztp_attempt(
+            &conn,
+            None,
+            serial,
+            mac,
+            ip,
+            action,
+            "http_not_acknowledged",
+            true,
+            "plain HTTP bootstrap refused: not secure",
+        );
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "plain HTTP bootstrap refused: HTTP is not secure. Use the HTTPS ZTP listener (FORGECTM_ZTP_TLS_CERT/KEY) or explicitly acknowledge an isolated provisioning network in Settings (ztp_http_ack_isolated_network)",
+        ));
+    }
+    Ok(())
+}
+
+const ZTP_COLS: &str = "id,serial,mac,device_id,device_name,site,country,role,vendor,os_family,\
+    template_id,template_version,selector,bootstrap_cred_ref,state,allowlisted,config_hash,\
+    secret_refs,token_issued_at,token_expires_at,token_used_at,callback_expires_at,\
+    claimed_at,confirmed_by,confirmed_at,delivered_at,enrolled_at,rotation_state,\
+    reject_reason,created_by,created,updated";
+
+fn enrollment_row(conn: &rusqlite::Connection, id: i64) -> Option<Value> {
+    // selector_json/secret_refs_json are renamed by rows_to_json suffix rule
+    let sql = format!(
+        "SELECT {} FROM ztp_enrollments WHERE id=?1",
+        ZTP_COLS
+            .replace("selector,", "selector_json,")
+            .replace("secret_refs,", "secret_refs_json,")
+    );
+    db::rows_to_json(conn, &sql, &[&id]).into_iter().next()
+}
+
+fn enrollment_by_serial(conn: &rusqlite::Connection, serial: &str) -> Option<Value> {
+    let id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM ztp_enrollments WHERE serial=?1",
+            rusqlite::params![ztp::normalize_serial(serial)],
+            |r| r.get(0),
+        )
+        .ok();
+    id.and_then(|i| enrollment_row(conn, i))
+}
+
+fn ztp_transition(
+    conn: &rusqlite::Connection,
+    id: i64,
+    from: &str,
+    to: &str,
+) -> Result<(), Response> {
+    if !ztp::can_transition(from, to) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            &format!("illegal ZTP state transition {from} -> {to}"),
+        ));
+    }
+    let _ = conn.execute(
+        "UPDATE ztp_enrollments SET state=?1, updated=?2 WHERE id=?3",
+        rusqlite::params![to, db::now(), id],
+    );
+    Ok(())
+}
+
+/// Render the bootstrap config at confirm time and pin its hash.
+/// Secret refs only; the stored/delivered text is the redacted render.
+fn render_bootstrap(
+    conn: &rusqlite::Connection,
+    enr: &Value,
+    actor: &str,
+) -> Result<Value, Response> {
+    let id = enr["id"].as_i64().unwrap_or(0);
+    let template_id = enr["template_id"].as_i64().ok_or_else(|| {
+        err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "template_id required to confirm (bootstrap template)",
+        )
+    })?;
+    // resolve or create the device record (collection stays OFF)
+    let device_id = match enr["device_id"].as_i64() {
+        Some(d) => d,
+        None => {
+            let name = s(enr, "device_name");
+            if name.is_empty() {
+                return Err(err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "device_id or device_name required to confirm",
+                ));
+            }
+            let body = json!({"name": name, "site": s(enr,"site"), "country": s(enr,"country"),
+                "role": s(enr,"role"), "vendor": s(enr,"vendor"), "os_family": s(enr,"os_family"),
+                "tags": ["ztp"], "vars": {}});
+            upsert_device(conn, &body, "ztp")
+                .map_err(|e| err(StatusCode::UNPROCESSABLE_ENTITY, &e))?
+        }
+    };
+    let device = device_row(conn, device_id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "device not found"))?;
+    let (t, version, text) = template_body(conn, template_id, enr["template_version"].as_i64())
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "template/version not found"))?;
+    let mut vars = merged_vars(conn, &device);
+    vars = render::deep_merge(
+        vars,
+        json!({"ztp": {"serial": s(enr,"serial"), "mac": s(enr,"mac"),
+            "enrollment_id": id, "bootstrap_cred_ref": s(enr,"bootstrap_cred_ref"),
+            "bootstrap_only": true}}),
+    );
+    let ctx = render::render_context(&device, vars);
+    let out = render::render_template(&text, &ctx).map_err(err_issues)?;
+    let hash = render::sha256_hex(&out.text);
+    let _ = conn.execute(
+        "UPDATE ztp_enrollments SET device_id=?1, template_id=?2, template_version=?3,
+         config_hash=?4, config_redacted=?5, secret_refs_json=?6, updated=?7 WHERE id=?8",
+        rusqlite::params![
+            device_id,
+            template_id,
+            version,
+            hash,
+            out.text,
+            Value::Array(out.secret_refs.clone()).to_string(),
+            db::now(),
+            id
+        ],
+    );
+    let _ = conn.execute(
+        "INSERT INTO renders(template_id,template_version,device_id,device_name,redacted_text,hash,secret_refs_json,variable_snapshot_json,validation_json,created_by,created)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        rusqlite::params![
+            template_id,
+            version,
+            device_id,
+            s(&device, "name"),
+            out.text,
+            hash,
+            Value::Array(out.secret_refs.clone()).to_string(),
+            render::redact_variables(&ctx).to_string(),
+            json!({"ztp_enrollment_id": id, "template": s(&t, "name")}).to_string(),
+            actor,
+            db::now()
+        ],
+    );
+    Ok(json!({"device_id": device_id, "template_id": template_id,
+              "template_version": version, "config_hash": hash,
+              "secret_refs": out.secret_refs}))
+}
+
+fn issue_ztp_token(
+    st: &AppState,
+    conn: &rusqlite::Connection,
+    enr: &Value,
+    actor: &str,
+) -> Result<String, Response> {
+    let id = enr["id"].as_i64().unwrap_or(0);
+    let serial = s(enr, "serial");
+    let ttl = ztp_config(st, conn)["token_ttl_secs"]
+        .as_i64()
+        .unwrap_or(900)
+        .clamp(10, 86400);
+    let token = ztp::new_token();
+    let now = db::now();
+    let _ = conn.execute(
+        "UPDATE ztp_enrollments SET token_hash=?1, token_issued_at=?2,
+         token_expires_at=?3, token_used_at=NULL, updated=?2 WHERE id=?4",
+        rusqlite::params![ztp::bound_token_hash(&serial, &token), now, now + ttl, id],
+    );
+    ztp_transition(conn, id, &s(enr, "state"), "token_issued")?;
+    db::audit(
+        conn,
+        actor,
+        "ztp.token_issue",
+        &format!("ztp:{serial}"),
+        &json!({"enrollment_id": id, "ttl_secs": ttl, "token_shown_once": true}),
+    );
+    Ok(token)
+}
+
+// ----- operator routes (/api/ztp/*, auth + RBAC) -----
+
+async fn ztp_status_ep(State(st): State<AppState>) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    sweep_ztp(&conn);
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    Json(json!({
+        "ztp": ztp_config(&st, &conn),
+        "pending_claims": count("SELECT COUNT(*) FROM ztp_enrollments WHERE state='claimed_pending_confirm'"),
+        "enrolled": count("SELECT COUNT(*) FROM ztp_enrollments WHERE state='enrolled'"),
+        "alerts_24h": count(&format!("SELECT COUNT(*) FROM ztp_attempts WHERE alert=1 AND created>{}", db::now() - 86400)),
+        "by_state": db::rows_to_json(&conn, "SELECT state, COUNT(*) AS n FROM ztp_enrollments GROUP BY state", &[]),
+    }))
+    .into_response()
+}
+
+async fn list_enrollments(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    sweep_ztp(&conn);
+    let sql = format!(
+        "SELECT {} FROM ztp_enrollments ORDER BY id DESC LIMIT 200",
+        ZTP_COLS
+            .replace("selector,", "selector_json,")
+            .replace("secret_refs,", "secret_refs_json,")
+    );
+    let mut rows = db::rows_to_json(&conn, &sql, &[]);
+    if let Some(state) = q.get("state") {
+        rows.retain(|r| r["state"].as_str() == Some(state.as_str()));
+    }
+    Json(json!({"enrollments": rows,
+        "note": "serial/MAC = enrollment-by-claim, not cryptographic identity; tokens stored hashed only, never listed"}))
+    .into_response()
+}
+
+async fn create_enrollment(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    Json(body): Json<Value>,
+) -> Response {
+    let serial = ztp::normalize_serial(&s(&body, "serial"));
+    if !ztp::valid_serial(&serial) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "valid serial required (4-64 chars: letters/digits/-/_/.)",
+        );
+    }
+    let mac_raw = s(&body, "mac");
+    if !ztp::valid_mac(&mac_raw) {
+        return err(StatusCode::BAD_REQUEST, "invalid MAC address");
+    }
+    let mac = ztp::normalize_mac(&mac_raw).unwrap_or_default();
+    let cred_ref = s(&body, "bootstrap_cred_ref");
+    if !ztp::valid_bootstrap_cred_ref(&cred_ref) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "bootstrap_cred_ref must be a reference (env:NAME, file:/path, vault://path), never a plaintext credential",
+        );
+    }
+    if body.get("password").is_some() || body.get("credential").is_some() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "plaintext credentials are never accepted; use bootstrap_cred_ref",
+        );
+    }
+    let conn = st.db.0.lock().unwrap();
+    if enrollment_by_serial(&conn, &serial).is_some() {
+        return err(
+            StatusCode::CONFLICT,
+            "serial already has an enrollment (allowlist is unique per serial)",
+        );
+    }
+    if let Some(tid) = body["template_id"].as_i64() {
+        if template_row(&conn, tid).is_none() {
+            return err(StatusCode::NOT_FOUND, "template not found");
+        }
+    }
+    if let Some(did) = body["device_id"].as_i64() {
+        if device_row(&conn, did).is_none() {
+            return err(StatusCode::NOT_FOUND, "device not found");
+        }
+    }
+    let now = db::now();
+    let _ = conn.execute(
+        "INSERT INTO ztp_enrollments(serial,mac,device_id,device_name,site,country,role,vendor,os_family,template_id,template_version,selector_json,bootstrap_cred_ref,state,allowlisted,created_by,created,updated)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'expected',1,?14,?15,?15)",
+        rusqlite::params![
+            serial,
+            mac,
+            body["device_id"].as_i64(),
+            s(&body, "device_name"),
+            s(&body, "site"),
+            s(&body, "country"),
+            s(&body, "role"),
+            s(&body, "vendor"),
+            s(&body, "os_family"),
+            body["template_id"].as_i64(),
+            body["template_version"].as_i64(),
+            body.get("selector").cloned().unwrap_or(json!({})).to_string(),
+            cred_ref,
+            a.username,
+            now
+        ],
+    );
+    let id = conn.last_insert_rowid();
+    db::audit(
+        &conn,
+        &a.username,
+        "ztp.allowlist_create",
+        &format!("ztp:{serial}"),
+        &json!({"enrollment_id": id}),
+    );
+    (
+        StatusCode::CREATED,
+        Json(json!({"enrollment": enrollment_row(&conn, id)})),
+    )
+        .into_response()
+}
+
+async fn get_enrollment(State(st): State<AppState>, AxPath(id): AxPath<i64>) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    sweep_ztp(&conn);
+    let Some(mut enr) = enrollment_row(&conn, id) else {
+        return err(StatusCode::NOT_FOUND, "enrollment not found");
+    };
+    let preview: String = conn
+        .query_row(
+            "SELECT config_redacted FROM ztp_enrollments WHERE id=?1",
+            rusqlite::params![id],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    enr["config_preview_redacted"] = json!(preview);
+    enr["attempts"] = json!(db::rows_to_json(
+        &conn,
+        "SELECT * FROM ztp_attempts WHERE enrollment_id=?1 ORDER BY id DESC LIMIT 50",
+        &[&id]
+    ));
+    Json(json!({"enrollment": enr})).into_response()
+}
+
+async fn confirm_enrollment(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+    Json(body): Json<Value>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    sweep_ztp(&conn);
+    let Some(mut enr) = enrollment_row(&conn, id) else {
+        return err(StatusCode::NOT_FOUND, "enrollment not found");
+    };
+    let state = s(&enr, "state");
+    if !["claimed_pending_confirm", "confirmed"].contains(&state.as_str()) {
+        return err(
+            StatusCode::CONFLICT,
+            &format!("cannot confirm from state {state} (claim first, or re-confirm after delivery via issue-token reconfirm)"),
+        );
+    }
+    // operator may assign/override target at confirm time
+    for (field, col) in [
+        ("device_name", "device_name"),
+        ("site", "site"),
+        ("country", "country"),
+        ("role", "role"),
+        ("vendor", "vendor"),
+        ("os_family", "os_family"),
+        ("bootstrap_cred_ref", "bootstrap_cred_ref"),
+    ] {
+        if let Some(v) = body[field].as_str() {
+            if field == "bootstrap_cred_ref" && !ztp::valid_bootstrap_cred_ref(v) {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "bootstrap_cred_ref must be a reference, never plaintext",
+                );
+            }
+            let _ = conn.execute(
+                &format!("UPDATE ztp_enrollments SET {col}=?1 WHERE id=?2"),
+                rusqlite::params![v, id],
+            );
+            enr[field] = json!(v);
+        }
+    }
+    for field in ["device_id", "template_id", "template_version"] {
+        if let Some(v) = body[field].as_i64() {
+            let _ = conn.execute(
+                &format!("UPDATE ztp_enrollments SET {field}=?1 WHERE id=?2"),
+                rusqlite::params![v, id],
+            );
+            enr[field] = json!(v);
+        }
+    }
+    let rendered = match render_bootstrap(&conn, &enr, &a.username) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    if let Err(e) = ztp_transition(&conn, id, &state, "confirmed") {
+        return e;
+    }
+    let _ = conn.execute(
+        "UPDATE ztp_enrollments SET confirmed_by=?1, confirmed_at=?2 WHERE id=?3",
+        rusqlite::params![a.username, db::now(), id],
+    );
+    db::audit(
+        &conn,
+        &a.username,
+        "ztp.confirm",
+        &format!("ztp:{}", s(&enr, "serial")),
+        &json!({"enrollment_id": id, "config_hash": rendered["config_hash"]}),
+    );
+    Json(json!({"enrollment": enrollment_row(&conn, id), "rendered": rendered,
+        "next": "device polls /ztp/v1/claim/status with its claim receipt to receive the single-use token once, or operator issues a token via /issue-token"}))
+    .into_response()
+}
+
+async fn reject_enrollment(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+    Json(body): Json<Value>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    sweep_ztp(&conn);
+    let Some(enr) = enrollment_row(&conn, id) else {
+        return err(StatusCode::NOT_FOUND, "enrollment not found");
+    };
+    if let Err(e) = ztp_transition(&conn, id, &s(&enr, "state"), "rejected") {
+        return e;
+    }
+    let _ = conn.execute(
+        "UPDATE ztp_enrollments SET reject_reason=?1, token_hash='', claim_receipt_hash='' WHERE id=?2",
+        rusqlite::params![s(&body, "reason"), id],
+    );
+    db::audit(
+        &conn,
+        &a.username,
+        "ztp.reject",
+        &format!("ztp:{}", s(&enr, "serial")),
+        &json!({"enrollment_id": id, "reason": s(&body, "reason")}),
+    );
+    Json(json!({"enrollment": enrollment_row(&conn, id)})).into_response()
+}
+
+async fn revoke_enrollment(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    sweep_ztp(&conn);
+    let Some(enr) = enrollment_row(&conn, id) else {
+        return err(StatusCode::NOT_FOUND, "enrollment not found");
+    };
+    if let Err(e) = ztp_transition(&conn, id, &s(&enr, "state"), "revoked") {
+        return e;
+    }
+    let _ = conn.execute(
+        "UPDATE ztp_enrollments SET token_hash='', callback_token_hash='', claim_receipt_hash='' WHERE id=?1",
+        rusqlite::params![id],
+    );
+    db::audit(
+        &conn,
+        &a.username,
+        "ztp.revoke",
+        &format!("ztp:{}", s(&enr, "serial")),
+        &json!({"enrollment_id": id}),
+    );
+    Json(json!({"enrollment": enrollment_row(&conn, id)})).into_response()
+}
+
+async fn issue_token_ep(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+    Json(body): Json<Value>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    sweep_ztp(&conn);
+    let Some(enr) = enrollment_row(&conn, id) else {
+        return err(StatusCode::NOT_FOUND, "enrollment not found");
+    };
+    let state = s(&enr, "state");
+    // re-delivery after delivery/enrollment requires explicit re-confirm
+    if ["config_delivered", "enrolled"].contains(&state.as_str()) {
+        if !body["reconfirm"].as_bool().unwrap_or(false) {
+            return err(
+                StatusCode::CONFLICT,
+                "re-delivery requires re-confirm: pass {\"reconfirm\": true} (re-renders bootstrap config, new token)",
+            );
+        }
+        if let Err(e) = render_bootstrap(&conn, &enr, &a.username) {
+            return e;
+        }
+        if let Err(e) = ztp_transition(&conn, id, &state, "confirmed") {
+            return e;
+        }
+        let _ = conn.execute(
+            "UPDATE ztp_enrollments SET confirmed_by=?1, confirmed_at=?2, callback_token_hash='' WHERE id=?3",
+            rusqlite::params![a.username, db::now(), id],
+        );
+        db::audit(
+            &conn,
+            &a.username,
+            "ztp.reconfirm",
+            &format!("ztp:{}", s(&enr, "serial")),
+            &json!({"enrollment_id": id}),
+        );
+    } else if !["confirmed", "token_issued"].contains(&state.as_str()) {
+        return err(
+            StatusCode::CONFLICT,
+            &format!("cannot issue token from state {state} (confirm the claim first)"),
+        );
+    }
+    let enr = enrollment_row(&conn, id).unwrap();
+    match issue_ztp_token(&st, &conn, &enr, &a.username) {
+        Ok(token) => Json(json!({"token": token, "shown_once": true,
+            "serial": s(&enr, "serial"),
+            "expires_at": enrollment_row(&conn, id).map(|e| e["token_expires_at"].clone()),
+            "warning": "single-use, serial-bound; shown once, stored hashed only"}))
+        .into_response(),
+        Err(e) => e,
+    }
+}
+
+async fn list_ztp_attempts(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    let limit: i64 = q
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100)
+        .min(500);
+    let rows = if q.get("alerts").map(|v| v == "true").unwrap_or(false) {
+        db::rows_to_json(
+            &conn,
+            "SELECT * FROM ztp_attempts WHERE alert=1 ORDER BY id DESC LIMIT ?1",
+            &[&limit],
+        )
+    } else {
+        db::rows_to_json(
+            &conn,
+            "SELECT * FROM ztp_attempts ORDER BY id DESC LIMIT ?1",
+            &[&limit],
+        )
+    };
+    Json(json!({"attempts": rows})).into_response()
+}
+
+// ----- device routes (/ztp/v1/*, token/receipt auth only) -----
+
+async fn ztp_claim(
+    State(st): State<AppState>,
+    ci: Option<ConnectInfo<std::net::SocketAddr>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let ip = peer_ip(&ci);
+    let serial = ztp::normalize_serial(&s(&body, "serial"));
+    let mac_raw = s(&body, "mac");
+    if let Err(e) = ztp_guard(&st, &ip, &serial, &mac_raw, "claim") {
+        return e;
+    }
+    let conn = st.db.0.lock().unwrap();
+    if !ztp::valid_serial(&serial) {
+        ztp_attempt(
+            &conn,
+            None,
+            &serial,
+            &mac_raw,
+            &ip,
+            "claim",
+            "invalid_serial",
+            true,
+            "",
+        );
+        return err(StatusCode::BAD_REQUEST, "valid serial required");
+    }
+    if !ztp::valid_mac(&mac_raw) {
+        ztp_attempt(
+            &conn,
+            None,
+            &serial,
+            &mac_raw,
+            &ip,
+            "claim",
+            "invalid_mac",
+            true,
+            "",
+        );
+        return err(StatusCode::BAD_REQUEST, "invalid MAC address");
+    }
+    let mac = ztp::normalize_mac(&mac_raw).unwrap_or_default();
+    sweep_ztp(&conn);
+    let now = db::now();
+    let receipt = ztp::new_claim_receipt();
+    let receipt_hash = ztp::bound_token_hash(&serial, &receipt);
+    match enrollment_by_serial(&conn, &serial) {
+        None => {
+            // non-allowlisted claim: recorded, pending owner confirm, alert
+            let _ = conn.execute(
+                "INSERT INTO ztp_enrollments(serial,mac,state,allowlisted,claim_receipt_hash,claimed_at,created_by,created,updated)
+                 VALUES(?1,?2,'claimed_pending_confirm',0,?3,?4,'ztp-claim',?4,?4)",
+                rusqlite::params![serial, mac, receipt_hash, now],
+            );
+            let id = conn.last_insert_rowid();
+            ztp_attempt(
+                &conn,
+                Some(id),
+                &serial,
+                &mac,
+                &ip,
+                "claim",
+                "pending_confirm_not_allowlisted",
+                true,
+                "serial not on allowlist; owner confirmation required",
+            );
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({"enrollment_id": id,
+                "state": "claimed_pending_confirm", "allowlisted": false,
+                "claim_receipt": receipt,
+                "message": "claim recorded; owner confirmation required before any token/config"})),
+            )
+                .into_response()
+        }
+        Some(enr) => {
+            let id = enr["id"].as_i64().unwrap_or(0);
+            let state = s(&enr, "state");
+            let known_mac = s(&enr, "mac");
+            if !known_mac.is_empty() && !mac.is_empty() && known_mac != mac {
+                ztp_attempt(
+                    &conn,
+                    Some(id),
+                    &serial,
+                    &mac,
+                    &ip,
+                    "claim",
+                    "mac_mismatch",
+                    true,
+                    "claimed MAC differs from allowlist MAC",
+                );
+                return err(
+                    StatusCode::CONFLICT,
+                    "MAC does not match the allowlisted MAC for this serial",
+                );
+            }
+            match state.as_str() {
+                "expected" | "rejected" | "expired" | "revoked" => {
+                    if let Err(e) = ztp_transition(&conn, id, &state, "claimed_pending_confirm") {
+                        return e;
+                    }
+                    let _ = conn.execute(
+                        "UPDATE ztp_enrollments SET mac=CASE WHEN mac='' THEN ?1 ELSE mac END,
+                         claim_receipt_hash=?2, claimed_at=?3, token_hash='', callback_token_hash='' WHERE id=?4",
+                        rusqlite::params![mac, receipt_hash, now, id],
+                    );
+                    ztp_attempt(
+                        &conn,
+                        Some(id),
+                        &serial,
+                        &mac,
+                        &ip,
+                        "claim",
+                        "pending_confirm",
+                        false,
+                        "allowlisted serial claimed; owner confirmation required (first claim)",
+                    );
+                    (StatusCode::ACCEPTED, Json(json!({"enrollment_id": id,
+                        "state": "claimed_pending_confirm",
+                        "allowlisted": enr["allowlisted"].as_i64().unwrap_or(0) == 1,
+                        "claim_receipt": receipt,
+                        "message": "claim recorded; owner confirmation required before any token/config"})))
+                    .into_response()
+                }
+                "claimed_pending_confirm" => {
+                    // retry: rotate receipt so a lost receipt is recoverable
+                    let _ = conn.execute(
+                        "UPDATE ztp_enrollments SET claim_receipt_hash=?1, claimed_at=?2 WHERE id=?3",
+                        rusqlite::params![receipt_hash, now, id],
+                    );
+                    ztp_attempt(
+                        &conn,
+                        Some(id),
+                        &serial,
+                        &mac,
+                        &ip,
+                        "claim",
+                        "pending_confirm_retry",
+                        true,
+                        "duplicate claim while pending; receipt rotated",
+                    );
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({"enrollment_id": id,
+                        "state": "claimed_pending_confirm", "claim_receipt": receipt,
+                        "message": "already pending owner confirmation; receipt rotated"})),
+                    )
+                        .into_response()
+                }
+                other => {
+                    ztp_attempt(
+                        &conn,
+                        Some(id),
+                        &serial,
+                        &mac,
+                        &ip,
+                        "claim",
+                        "already_claimed",
+                        true,
+                        &format!("state={other}"),
+                    );
+                    err(
+                        StatusCode::CONFLICT,
+                        &format!("serial already in state {other}; re-provisioning requires operator re-confirm"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+async fn ztp_claim_status(
+    State(st): State<AppState>,
+    ci: Option<ConnectInfo<std::net::SocketAddr>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let ip = peer_ip(&ci);
+    let serial = ztp::normalize_serial(&s(&body, "serial"));
+    if let Err(e) = ztp_guard(&st, &ip, &serial, "", "claim_status") {
+        return e;
+    }
+    let conn = st.db.0.lock().unwrap();
+    sweep_ztp(&conn);
+    let Some(enr) = enrollment_by_serial(&conn, &serial) else {
+        ztp_attempt(
+            &conn,
+            None,
+            &serial,
+            "",
+            &ip,
+            "claim_status",
+            "unknown_serial",
+            true,
+            "",
+        );
+        return err(StatusCode::UNAUTHORIZED, "unknown serial or receipt");
+    };
+    let id = enr["id"].as_i64().unwrap_or(0);
+    let stored: String = conn
+        .query_row(
+            "SELECT claim_receipt_hash FROM ztp_enrollments WHERE id=?1",
+            rusqlite::params![id],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    if !ztp::verify_bound_token(&serial, &s(&body, "claim_receipt"), &stored) {
+        ztp_attempt(
+            &conn,
+            Some(id),
+            &serial,
+            "",
+            &ip,
+            "claim_status",
+            "bad_receipt",
+            true,
+            "",
+        );
+        return err(StatusCode::UNAUTHORIZED, "unknown serial or receipt");
+    }
+    let state = s(&enr, "state");
+    match state.as_str() {
+        "confirmed" => match issue_ztp_token(&st, &conn, &enr, &format!("ztp-device:{serial}")) {
+            Ok(token) => {
+                ztp_attempt(
+                    &conn,
+                    Some(id),
+                    &serial,
+                    "",
+                    &ip,
+                    "claim_status",
+                    "token_issued",
+                    false,
+                    "token delivered once via claim status",
+                );
+                Json(json!({"enrollment_id": id, "state": "token_issued",
+                    "token": token, "shown_once": true,
+                    "config_url": "/ztp/v1/config",
+                    "config_hash": enr["config_hash"],
+                    "expires_at": enrollment_row(&conn, id).map(|e| e["token_expires_at"].clone())}))
+                .into_response()
+            }
+            Err(e) => e,
+        },
+        "token_issued" => Json(json!({"enrollment_id": id, "state": state,
+            "token_shown_once": true,
+            "message": "token already issued and shown once; operator can re-issue"}))
+        .into_response(),
+        _ => Json(json!({"enrollment_id": id, "state": state})).into_response(),
+    }
+}
+
+fn bearer(headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn header_str(headers: &axum::http::HeaderMap, name: &str) -> String {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+async fn ztp_config_ep(
+    State(st): State<AppState>,
+    ci: Option<ConnectInfo<std::net::SocketAddr>>,
+    req: Request,
+) -> Response {
+    let ip = peer_ip(&ci);
+    let serial = ztp::normalize_serial(&header_str(req.headers(), "x-forgectm-serial"));
+    let token = bearer(req.headers());
+    if let Err(e) = ztp_guard(&st, &ip, &serial, "", "config") {
+        return e;
+    }
+    let conn = st.db.0.lock().unwrap();
+    sweep_ztp(&conn);
+    let Some(enr) = enrollment_by_serial(&conn, &serial) else {
+        ztp_attempt(
+            &conn,
+            None,
+            &serial,
+            "",
+            &ip,
+            "config",
+            "unknown_serial",
+            true,
+            "",
+        );
+        return err(StatusCode::UNAUTHORIZED, "invalid serial or token");
+    };
+    let id = enr["id"].as_i64().unwrap_or(0);
+    let (stored, used_at, expires_at, config): (String, Option<i64>, Option<i64>, String) = conn
+        .query_row(
+            "SELECT token_hash, token_used_at, token_expires_at, config_redacted FROM ztp_enrollments WHERE id=?1",
+            rusqlite::params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap_or_default();
+    if used_at.is_some() {
+        ztp_attempt(
+            &conn,
+            Some(id),
+            &serial,
+            "",
+            &ip,
+            "config",
+            "token_replay",
+            true,
+            "single-use token presented again after delivery",
+        );
+        return err(
+            StatusCode::GONE,
+            "token already used (single-use); re-delivery requires operator re-confirm + new token",
+        );
+    }
+    if !ztp::verify_bound_token(&serial, &token, &stored) {
+        ztp_attempt(
+            &conn,
+            Some(id),
+            &serial,
+            "",
+            &ip,
+            "config",
+            "bad_token",
+            true,
+            "token does not verify for this serial (serial-bound)",
+        );
+        return err(StatusCode::UNAUTHORIZED, "invalid serial or token");
+    }
+    if expires_at.map(|e| e < db::now()).unwrap_or(true) {
+        let _ = ztp_transition(&conn, id, &s(&enr, "state"), "expired");
+        ztp_attempt(
+            &conn,
+            Some(id),
+            &serial,
+            "",
+            &ip,
+            "config",
+            "token_expired",
+            true,
+            "",
+        );
+        return err(StatusCode::GONE, "token expired; operator must re-issue");
+    }
+    if s(&enr, "state") != "token_issued" {
+        ztp_attempt(
+            &conn,
+            Some(id),
+            &serial,
+            "",
+            &ip,
+            "config",
+            "wrong_state",
+            true,
+            &format!("state={}", s(&enr, "state")),
+        );
+        return err(
+            StatusCode::CONFLICT,
+            &format!(
+                "enrollment state {} cannot deliver config",
+                s(&enr, "state")
+            ),
+        );
+    }
+    // deliver once: burn token, issue single-use callback token
+    let callback = ztp::new_token();
+    let cb_ttl = ztp_config(&st, &conn)["callback_ttl_secs"]
+        .as_i64()
+        .unwrap_or(3600)
+        .clamp(60, 86400);
+    let now = db::now();
+    let _ = conn.execute(
+        "UPDATE ztp_enrollments SET token_used_at=?1, delivered_at=?1,
+         callback_token_hash=?2, callback_expires_at=?3, callback_used_at=NULL WHERE id=?4",
+        rusqlite::params![
+            now,
+            ztp::bound_token_hash(&serial, &callback),
+            now + cb_ttl,
+            id
+        ],
+    );
+    if let Err(e) = ztp_transition(&conn, id, "token_issued", "config_delivered") {
+        return e;
+    }
+    ztp_attempt(
+        &conn,
+        Some(id),
+        &serial,
+        "",
+        &ip,
+        "config",
+        "delivered",
+        false,
+        &format!("config_hash={}", s(&enr, "config_hash")),
+    );
+    let mut resp = (StatusCode::OK, config).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        "text/plain; charset=utf-8".parse().unwrap(),
+    );
+    h.insert(
+        "x-forgectm-config-hash",
+        s(&enr, "config_hash").parse().unwrap(),
+    );
+    h.insert("x-forgectm-enrollment-id", id.to_string().parse().unwrap());
+    h.insert("x-forgectm-callback-token", callback.parse().unwrap());
+    h.insert(
+        "x-forgectm-callback-expires-at",
+        (now + cb_ttl).to_string().parse().unwrap(),
+    );
+    resp
+}
+
+async fn ztp_callback(
+    State(st): State<AppState>,
+    ci: Option<ConnectInfo<std::net::SocketAddr>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let ip = peer_ip(&ci);
+    let serial = ztp::normalize_serial(&s(&body, "serial"));
+    let token = bearer(&headers);
+    if let Err(e) = ztp_guard(&st, &ip, &serial, "", "callback") {
+        return e;
+    }
+    let conn = st.db.0.lock().unwrap();
+    sweep_ztp(&conn);
+    let Some(enr) = enrollment_by_serial(&conn, &serial) else {
+        ztp_attempt(
+            &conn,
+            None,
+            &serial,
+            "",
+            &ip,
+            "callback",
+            "unknown_serial",
+            true,
+            "",
+        );
+        return err(StatusCode::UNAUTHORIZED, "invalid serial or callback token");
+    };
+    let id = enr["id"].as_i64().unwrap_or(0);
+    let (stored, used_at, expires_at): (String, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT callback_token_hash, callback_used_at, callback_expires_at FROM ztp_enrollments WHERE id=?1",
+            rusqlite::params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap_or_default();
+    if used_at.is_some() {
+        ztp_attempt(
+            &conn,
+            Some(id),
+            &serial,
+            "",
+            &ip,
+            "callback",
+            "callback_replay",
+            true,
+            "",
+        );
+        return err(StatusCode::GONE, "callback token already used (single-use)");
+    }
+    if !ztp::verify_bound_token(&serial, &token, &stored) {
+        ztp_attempt(
+            &conn,
+            Some(id),
+            &serial,
+            "",
+            &ip,
+            "callback",
+            "bad_callback_token",
+            true,
+            "",
+        );
+        return err(StatusCode::UNAUTHORIZED, "invalid serial or callback token");
+    }
+    if expires_at.map(|e| e < db::now()).unwrap_or(true) {
+        ztp_attempt(
+            &conn,
+            Some(id),
+            &serial,
+            "",
+            &ip,
+            "callback",
+            "callback_expired",
+            true,
+            "",
+        );
+        return err(StatusCode::GONE, "callback token expired");
+    }
+    if s(&body, "status") != "enrolled" {
+        ztp_attempt(
+            &conn,
+            Some(id),
+            &serial,
+            "",
+            &ip,
+            "callback",
+            "bad_status",
+            true,
+            &s(&body, "status"),
+        );
+        return err(StatusCode::BAD_REQUEST, "status must be \"enrolled\"");
+    }
+    if let Err(e) = ztp_transition(&conn, id, &s(&enr, "state"), "enrolled") {
+        return e;
+    }
+    let now = db::now();
+    let _ = conn.execute(
+        "UPDATE ztp_enrollments SET callback_used_at=?1, enrolled_at=?1,
+         rotation_state='pending_rotation' WHERE id=?2",
+        rusqlite::params![now, id],
+    );
+    ztp_attempt(
+        &conn,
+        Some(id),
+        &serial,
+        "",
+        &ip,
+        "callback",
+        "enrolled",
+        false,
+        "enroll-then-rotate: rotation task pending",
+    );
+    let collection_enabled = enr["device_id"]
+        .as_i64()
+        .and_then(|d| device_row(&conn, d))
+        .map(|d| d["collection_enabled"].as_i64().unwrap_or(0) == 1)
+        .unwrap_or(false);
+    Json(json!({"enrollment_id": id, "state": "enrolled",
+        "rotation": {"state": "pending_rotation",
+            "action": "rotate bootstrap credentials now (suggested: M4 push plan via RunForge); rotation is not automatic"},
+        "collection_enabled": collection_enabled,
+        "collection_note": "collection remains OFF until an operator explicitly enables it per device"}))
+    .into_response()
+}
+
 // ---------- settings ----------
 
 async fn get_settings_ep(State(st): State<AppState>) -> Response {
@@ -4794,6 +6058,7 @@ async fn get_settings_ep(State(st): State<AppState>) -> Response {
             "executor": "RunForge only; ForgeCTM never pushes directly",
             "roles": "operator creates/simulates/submits, approver|admin approves (SoD default on), viewer read-only",
         },
+        "ztp": ztp_config(&st, &conn),
         "collection": "read-only SSH, default-off per device, allowlisted show/display command only",
         "ssh_transport": "russh (pure Rust), host-key pinned/TOFU, no accept-all mode",
     }))
@@ -4835,6 +6100,28 @@ async fn put_settings_ep(
     }
     if let Some(v) = body["push_sod_required"].as_bool() {
         db::set_setting(&conn, "push_sod_required", if v { "1" } else { "0" });
+    }
+    for (key, min, max) in [
+        ("ztp_token_ttl_secs", 10i64, 86400i64),
+        ("ztp_claim_ttl_secs", 60, 30 * 86400),
+        ("ztp_callback_ttl_secs", 60, 86400),
+        ("ztp_rate_limit_per_ip_per_min", 1, 100000),
+        ("ztp_rate_limit_global_per_min", 1, 100000),
+    ] {
+        if let Some(v) = body[key].as_i64() {
+            if !(min..=max).contains(&v) {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    &format!("{key} must be {min}..={max}"),
+                );
+            }
+            db::set_setting(&conn, key, &v.to_string());
+        }
+    }
+    for key in ["ztp_enabled", "ztp_http_ack_isolated_network"] {
+        if let Some(v) = body[key].as_bool() {
+            db::set_setting(&conn, key, if v { "1" } else { "0" });
+        }
     }
     for key in [
         "runforge_base_url",
@@ -4930,7 +6217,7 @@ async fn health(State(st): State<AppState>) -> Response {
     );
     Json(
         json!({"status": "ok", "service": "forgectm", "version": env!("CARGO_PKG_VERSION"),
-        "milestone": "M4", "mode": if st.ui_enabled { "gui+api" } else { "api-only" },
+        "milestone": "M5", "mode": if st.ui_enabled { "gui+api" } else { "api-only" },
         "gui": st.ui_enabled, "db": "sqlite-wal",
         "templates": count("SELECT COUNT(*) FROM templates"),
         "devices": count("SELECT COUNT(*) FROM devices"),
@@ -4949,8 +6236,12 @@ async fn health(State(st): State<AppState>) -> Response {
         "pending_approvals": count("SELECT COUNT(*) FROM push_plans WHERE state='awaiting_approval'"),
         "active_executions": count("SELECT COUNT(*) FROM push_plan_targets WHERE state IN ('submitted','executing','verifying')"),
         "runforge_configured": runforge_config(&conn)["configured"],
-        "not_in_m4": ["ZTP (M5)", "live ForgeSoT/vault",
-                      "real RunForge/device verification (fixture-tested only)"]}),
+        "ztp_enabled": ztp_config(&st, &conn)["enabled"],
+        "ztp_pending_claims": count("SELECT COUNT(*) FROM ztp_enrollments WHERE state='claimed_pending_confirm'"),
+        "ztp_enrolled": count("SELECT COUNT(*) FROM ztp_enrollments WHERE state='enrolled'"),
+        "ztp_alerts_24h": count(&format!("SELECT COUNT(*) FROM ztp_attempts WHERE alert=1 AND created>{}", db::now() - 86400)),
+        "not_yet": ["live ForgeSoT/vault",
+                      "real RunForge/device/DHCP verification (fixture-tested only, lab capture owed)"]}),
     )
     .into_response()
 }
@@ -5229,6 +6520,67 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "Execution history (?plan_id=&device_id=&status=&actor=)",
     ),
     ("GET", "/api/audit", "Audit log with actor"),
+    (
+        "GET",
+        "/api/ztp/status",
+        "ZTP endpoint status/transport/counts (M5)",
+    ),
+    ("GET", "/api/ztp/enrollments", "ZTP enrollments (?state=)"),
+    (
+        "POST",
+        "/api/ztp/enrollments",
+        "Pre-register expected device (serial allowlist)",
+    ),
+    (
+        "GET",
+        "/api/ztp/enrollments/{id}",
+        "Enrollment detail + redacted preview + attempts",
+    ),
+    (
+        "POST",
+        "/api/ztp/enrollments/{id}/confirm",
+        "Owner-confirm claim; renders+pins bootstrap config",
+    ),
+    (
+        "POST",
+        "/api/ztp/enrollments/{id}/reject",
+        "Reject pending claim",
+    ),
+    (
+        "POST",
+        "/api/ztp/enrollments/{id}/revoke",
+        "Revoke enrollment + tokens",
+    ),
+    (
+        "POST",
+        "/api/ztp/enrollments/{id}/issue-token",
+        "Issue single-use token (shown once; re-delivery needs reconfirm)",
+    ),
+    (
+        "GET",
+        "/api/ztp/attempts",
+        "ZTP claim attempts (?alerts=true)",
+    ),
+    (
+        "POST",
+        "/ztp/v1/claim",
+        "DEVICE: claim by serial/MAC (receipt auth, rate-limited)",
+    ),
+    (
+        "POST",
+        "/ztp/v1/claim/status",
+        "DEVICE: poll claim; token shown once when confirmed",
+    ),
+    (
+        "GET",
+        "/ztp/v1/config",
+        "DEVICE: fetch bootstrap config once (serial-bound token)",
+    ),
+    (
+        "POST",
+        "/ztp/v1/callback",
+        "DEVICE: enrolled callback (single-use callback token)",
+    ),
 ];
 
 fn openapi() -> Value {
@@ -5237,14 +6589,14 @@ fn openapi() -> Value {
         let entry = paths.entry(path.to_string()).or_insert_with(|| json!({}));
         entry[method.to_lowercase()] = json!({
             "summary": summary,
-            "security": if *path == "/api/auth/login" { json!([]) } else { json!([{"bearerAuth": []}]) },
+            "security": if *path == "/api/auth/login" || *path == "/ztp/v1/claim" || *path == "/ztp/v1/claim/status" { json!([]) } else { json!([{"bearerAuth": []}]) },
             "responses": {"200": {"description": "ok"}, "401": {"description": "unauthenticated"},
                           "403": {"description": "forbidden"}, "422": {"description": "loud validation failure"}}
         });
     }
     json!({"openapi": "3.0.3",
         "info": {"title": "ForgeCTM API", "version": env!("CARGO_PKG_VERSION"),
-                 "description": "M4 templates+render+read-only collection+encrypted backup+drift+compliance+advisory remediation+push plans via RunForge (never direct push). Auth on every route except login. GUI is only an API client; same API in serve and serve --no-ui."},
+                 "description": "M5 templates+render+read-only collection+encrypted backup+drift+compliance+advisory remediation+push plans via RunForge (never direct push)+Day-0 ZTP (default-off, device routes /ztp/v1/* token/receipt auth only). Operator auth on every /api route except login. GUI is only an API client; same API in serve and serve --no-ui."},
         "paths": paths,
         "components": {"securitySchemes": {"bearerAuth":
             {"type": "http", "scheme": "bearer", "description": "Session token from /api/auth/login or API token"}}}})
@@ -5261,7 +6613,7 @@ async fn docs_ep() -> Response {
             "<tr><td><b>{m}</b></td><td><code>{p}</code></td><td>{s}</td></tr>"
         ));
     }
-    Html(format!("<!doctype html><title>ForgeCTM API</title><style>body{{font-family:system-ui;margin:24px}}table{{border-collapse:collapse}}td{{padding:6px 10px;border-bottom:1px solid #ddd}}</style><h1>ForgeCTM API (M4)</h1><p>Auth: <code>Authorization: Bearer &lt;token&gt;</code> on every route except login. Spec: <code>/api/openapi.json</code></p><table>{rows}</table>")).into_response()
+    Html(format!("<!doctype html><title>ForgeCTM API</title><style>body{{font-family:system-ui;margin:24px}}table{{border-collapse:collapse}}td{{padding:6px 10px;border-bottom:1px solid #ddd}}</style><h1>ForgeCTM API (M5)</h1><p>Auth: <code>Authorization: Bearer &lt;token&gt;</code> on every route except login. Spec: <code>/api/openapi.json</code></p><table>{rows}</table>")).into_response()
 }
 
 async fn gui_root(State(st): State<AppState>) -> Response {
@@ -5370,12 +6722,36 @@ fn router(state: AppState) -> Router {
         .route("/api/push-plans/:id/rollback", post(rollback_push_plan))
         .route("/api/executions", get(list_executions))
         .route("/api/audit", get(list_audit))
+        .route("/api/ztp/status", get(ztp_status_ep))
+        .route(
+            "/api/ztp/enrollments",
+            get(list_enrollments).post(create_enrollment),
+        )
+        .route("/api/ztp/enrollments/:id", get(get_enrollment))
+        .route("/api/ztp/enrollments/:id/confirm", post(confirm_enrollment))
+        .route("/api/ztp/enrollments/:id/reject", post(reject_enrollment))
+        .route("/api/ztp/enrollments/:id/revoke", post(revoke_enrollment))
+        .route("/api/ztp/enrollments/:id/issue-token", post(issue_token_ep))
+        .route("/api/ztp/attempts", get(list_ztp_attempts))
         .layer(middleware::from_fn_with_state(state.clone(), auth_mw));
     Router::new()
         .route("/", get(gui_root))
         .route("/index.html", get(gui_root))
         .merge(api)
+        .merge(device_router())
         .with_state(state)
+}
+
+/// Device-facing ZTP bootstrap routes: separate namespace, token/
+/// receipt auth only — operator sessions/tokens are not accepted
+/// here (they simply do not verify), and device tokens do not
+/// verify on operator routes.
+fn device_router() -> Router<AppState> {
+    Router::new()
+        .route("/ztp/v1/claim", post(ztp_claim))
+        .route("/ztp/v1/claim/status", post(ztp_claim_status))
+        .route("/ztp/v1/config", get(ztp_config_ep))
+        .route("/ztp/v1/callback", post(ztp_callback))
 }
 
 fn admin_cli(args: &[String]) -> i32 {
@@ -5423,7 +6799,7 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("version") | Some("--version") => {
-            println!("forgectm {} (M4)", env!("CARGO_PKG_VERSION"));
+            println!("forgectm {} (M5)", env!("CARGO_PKG_VERSION"));
         }
         Some("admin") => std::process::exit(admin_cli(&args[2..])),
         Some("fake-device") => {
@@ -5480,11 +6856,30 @@ async fn main() {
                 Ok(_) => eprintln!("[forgectm] backup key configured (AES-256-GCM at rest)"),
                 Err(e) => eprintln!("[forgectm] WARNING: {e}"),
             }
+            // Optional HTTPS listener for ZTP bootstrap only.
+            let tls_cert = std::env::var("FORGECTM_ZTP_TLS_CERT")
+                .ok()
+                .filter(|v| !v.is_empty());
+            let tls_key = std::env::var("FORGECTM_ZTP_TLS_KEY")
+                .ok()
+                .filter(|v| !v.is_empty());
+            let tls_port: u16 = std::env::var("FORGECTM_ZTP_TLS_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8643);
+            let ztp_tls_status = match (&tls_cert, &tls_key) {
+                (Some(_), Some(_)) => format!("configured, listening https://{bind}:{tls_port}/ztp/v1/* (bootstrap routes only)"),
+                (None, None) => "not configured (set FORGECTM_ZTP_TLS_CERT + FORGECTM_ZTP_TLS_KEY)".to_string(),
+                _ => "MISCONFIGURED: set BOTH FORGECTM_ZTP_TLS_CERT and FORGECTM_ZTP_TLS_KEY".to_string(),
+            };
             let state = AppState {
                 db,
                 ui_enabled,
                 backup_key,
                 in_flight: Arc::new(std::sync::Mutex::new(HashSet::new())),
+                ztp_rate: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                ztp_tls: false,
+                ztp_tls_status,
             };
             bootstrap(&state);
             // Scheduled collection: sequential, per-device lock inside
@@ -5517,21 +6912,54 @@ async fn main() {
                     }
                 });
             }
+            if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
+                #[allow(deprecated)]
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                match axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key).await {
+                    Ok(cfg) => {
+                        let mut tls_state = state.clone();
+                        tls_state.ztp_tls = true;
+                        let addr: std::net::SocketAddr = format!("{bind}:{tls_port}")
+                            .parse()
+                            .expect("ztp tls bind addr");
+                        eprintln!("[forgectm] ZTP HTTPS bootstrap listener on https://{addr}/ztp/v1/* (device routes only)");
+                        tokio::spawn(async move {
+                            if let Err(e) = axum_server::bind_rustls(addr, cfg)
+                                .serve(
+                                    device_router()
+                                        .with_state(tls_state)
+                                        .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                                )
+                                .await
+                            {
+                                eprintln!("[forgectm] WARNING: ZTP HTTPS listener failed: {e}");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("[forgectm] WARNING: ZTP TLS cert/key load failed ({e}); HTTPS bootstrap unavailable, HTTP still requires isolated-network acknowledgement");
+                    }
+                }
+            }
             let listener = tokio::net::TcpListener::bind((bind.as_str(), port))
                 .await
                 .expect("bind failed");
             eprintln!(
-                "[forgectm] M4 {} listening on http://{bind}:{port} data={} auth=required",
+                "[forgectm] M5 {} listening on http://{bind}:{port} data={} auth=required ztp={}",
                 if ui_enabled {
                     "GUI+API"
                 } else {
                     "API only (--no-ui)"
                 },
-                data_dir.display()
+                data_dir.display(),
+                state.ztp_tls_status
             );
-            axum::serve(listener, router(state))
-                .await
-                .expect("server failed");
+            axum::serve(
+                listener,
+                router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .expect("server failed");
         }
         Some(other) => {
             eprintln!("unknown command {other}\nusage: forgectm serve [--no-ui] [--bind A] [--port N] [--data-dir D]\n       forgectm admin create-user --data-dir D --username U --password P --role R\n       forgectm fake-device [--port N] [--config-file F] [--mode ok|auth-fail|slow]  (test fixture, loopback)\n       forgectm version");

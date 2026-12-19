@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.5.0 — M5: Day-0 ZTP (2026-12-19)
+
+- ZTP endpoint default-OFF (Settings or FORGECTM_ZTP_ENABLED),
+  rate-limited per-IP + global (429 loud), every claim attempt
+  audited, security-relevant attempts alert in GUI/API.
+- Serial allowlist pre-registration + owner-confirm on first claim
+  (non-allowlisted claims pending + alert, reject path); states
+  expected/claimed_pending_confirm/confirmed/token_issued/
+  config_delivered/enrolled/rejected/expired/revoked, illegal
+  transitions rejected.
+- Single-use short-TTL serial-bound token, stored hashed only
+  (constant-time verify), shown once via claim-status poll or
+  operator issue-token; replay/expired/wrong-serial refused loudly.
+  Re-delivery requires re-confirm + new token.
+- Bootstrap config rendered at confirm (M1 engine, layered vars),
+  hash-pinned, secret refs only — no long-lived secrets; redacted
+  operator preview; delivered once; enrolled callback single-use;
+  rotation_state=pending_rotation (rotate via M4 push plan, not
+  automatic); collection remains off until explicitly enabled.
+- Transport: optional HTTPS bootstrap listener (rustls,
+  FORGECTM_ZTP_TLS_CERT/KEY/PORT, device routes only) or plain
+  HTTP only with explicit isolated-provisioning-network
+  acknowledgement — HTTP never called secure. DHCP out of scope;
+  docs/ZTP.md has threat model + DHCP guidance + lab steps.
+- Device routes /ztp/v1/* separate namespace, token/receipt auth
+  only; operator tokens refused there and device tokens refused on
+  operator API (tested). 94 API routes, GUI ZTP screen + status
+  strip pending claims, device detail enrollment link.
+- Honest labels: simulated_fixture_tested (fake-device HTTP/HTTPS
+  flow in scripts/e2e_m5.py); no real device/DHCP tested, lab
+  packet capture owed. Agreed plan v2 M1–M5 now complete.
+
 ## 0.4.0 — M4: push plans via RunForge (2026-12-19)
 
 - Hash-pinned push plans from stored renders or advisory

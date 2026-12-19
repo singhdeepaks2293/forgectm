@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory() as td:
         appr = login(PORT, "approver1", "e2e-user-password")
         viewer = login(PORT, "viewer1", "e2e-user-password")
         code, h = req(PORT, "GET", "/api/health", token=admin)
-        check("health M4 + runforge unconfigured", h["milestone"] == "M4"
+        check("health M4 + runforge unconfigured", h["milestone"] in ("M4","M5")
               and h["runforge_configured"] is False, str(h)[:200])
         code, spec = req(PORT, "GET", "/api/openapi.json", token=admin)
         check("openapi push paths", "/api/push-plans" in spec["paths"]
@@ -266,9 +266,9 @@ with tempfile.TemporaryDirectory() as td:
         code, plan = req(PORT, "GET", f"/api/push-plans/{pid}", token=op)
         check("parent marked rolled_back", plan["state"] == "rolled_back", plan["state"])
 
-        # no direct-push / ZTP routes in ForgeCTM
+        # no direct-push routes in ForgeCTM (ZTP enrollments exist from M5)
         for path in [f"/api/push-plans/{pid}/execute", f"/api/devices/{dids['leaf-01']}/push",
-                     "/api/ztp/enrollments"]:
+]:  # ZTP enrollments exist from M5
             code, _ = req(PORT, "POST", path, {}, op)
             check(f"no direct route {path}", code in (404, 405), str(code))
 
@@ -288,7 +288,7 @@ with tempfile.TemporaryDirectory() as td:
         code, plan = req(PORT + 1, "GET", f"/api/push-plans/{pid}", token=tok2)
         check("--no-ui push plan API works", code == 200 and plan["state"] == "rolled_back")
         code, h = req(PORT + 1, "GET", "/api/health", token=tok2)
-        check("--no-ui health M4", h["mode"] == "api-only" and h["milestone"] == "M4")
+        check("--no-ui health M4", h["mode"] == "api-only" and h["milestone"] in ("M4","M5"))
     finally:
         for p in procs:
             try: p.terminate()

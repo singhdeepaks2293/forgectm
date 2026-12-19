@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory() as td:
         check("unauthenticated 401", code == 401)
         tok = login(18661)
         code, h = req(18661, "GET", "/api/health", token=tok)
-        check("health M3", h["milestone"] in ("M3","M4") and h["compliance_rules"] >= 8, str(h)[:200])
+        check("health M3", h["milestone"] in ("M3","M4","M5") and h["compliance_rules"] >= 8, str(h)[:200])
         code, spec = req(18661, "GET", "/api/openapi.json", token=tok)
         check("openapi M3 paths", "/api/compliance/rules" in spec["paths"]
               and "/api/remediation-plans" in spec["paths"], str(len(spec["paths"])))
@@ -185,7 +185,7 @@ with tempfile.TemporaryDirectory() as td:
         # no execution route exists in M3
         for path in [f"/api/remediation-plans/{plan['id']}/execute",
                      f"/api/remediation-plans/{plan['id']}/apply",
-                     "/api/push", "/api/ztp/enrollments"]:
+                     "/api/push"]:  # ZTP enrollments exist from M5
             code, _ = req(18661, "POST", path, {}, tok)
             check(f"no execution route {path}", code in (404, 405), str(code))
         # rule update bumps version
@@ -249,7 +249,7 @@ with tempfile.TemporaryDirectory() as td:
         check("--no-ui advisory plan", code == 201 and plan["executable"] is False
               and "no transport input telnet" in plan["diff_text"], str(plan)[:300])
         code, h = req(18662, "GET", "/api/health", token=tok)
-        check("--no-ui health M3", h["mode"] == "api-only" and h["milestone"] in ("M3","M4"))
+        check("--no-ui health M3", h["mode"] == "api-only" and h["milestone"] in ("M3","M4","M5"))
     finally:
         p.terminate(); p.wait()
         fake.terminate(); fake.wait()

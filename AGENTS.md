@@ -14,7 +14,8 @@ POC approved as final UI direction. Milestones are owner-gated.
 - M1 = templates + layered variables + render preview + diff (built).
   M2 = read-only collection + encrypted backup + drift (built).
   M3 = compliance rules + advisory remediation (built).
-  M4 = push plans via RunForge (built). M5 ZTP — do not start early.
+  M4 = push plans via RunForge (built). M5 = Day-0 ZTP (built).
+  Agreed plan M1–M5 complete; further scope needs owner + reviewers.
 
 ## Hard rules
 1. **API-first, with/without GUI.** Every GUI capability exists in
@@ -49,9 +50,9 @@ POC approved as final UI direction. Milestones are owner-gated.
    derivatives only, operator+ for content. Retention never prunes
    pinned/latest.
 9. **Tests before done.** `cargo test` (corpus parity gate +
-   `tests/m2.rs` + `tests/m3.rs` + `tests/m4.rs`) + `python3 scripts/e2e.py` +
+   `tests/m2.rs` + `tests/m3.rs` + `tests/m4.rs` + `tests/m5.rs`) + `python3 scripts/e2e.py` +
    `python3 scripts/e2e_m2.py` + `python3 scripts/e2e_m3.py` +
-   `python3 scripts/e2e_m4.py` both
+   `python3 scripts/e2e_m4.py` + `python3 scripts/e2e_m5.py` both
    modes before calling anything complete. Honest verified/simulated labels in README. Real-device
    claims need lab packet capture first.
 10. **Embedded files in Docker COPY set.** `include_str!` files
@@ -67,7 +68,14 @@ POC approved as final UI direction. Milestones are owner-gated.
     hash re-verify; SoD + simulated-capability ack; completed only
     after post-check verification. Handoff contract:
     docs/RUNFORGE-HANDOFF.md.
-13. **Hooks.** `python3 scripts/hooks/check.py --staged` before
+13. **ZTP (M5).** Endpoint default-off, rate-limited, owner-confirm
+    first claim, single-use serial-bound token hashed only,
+    bootstrap secret refs only, enroll-then-rotate, collection
+    never auto-enabled. HTTP bootstrap only with explicit
+    isolated-network acknowledgement; never call HTTP secure.
+    Device routes /ztp/v1/* token/receipt auth only, separate
+    from operator auth. Threat model: docs/ZTP.md.
+14. **Hooks.** `python3 scripts/hooks/check.py --staged` before
    committing (`git config core.hooksPath scripts/hooks`). Never
    bypass it to land a secret — remove the secret.
 

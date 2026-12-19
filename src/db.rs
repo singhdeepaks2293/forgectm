@@ -187,7 +187,41 @@ pub fn open(data_dir: &Path) -> Db {
            runforge_execution_id TEXT NOT NULL DEFAULT '',
            state TEXT NOT NULL, actor TEXT NOT NULL,
            detail_json TEXT NOT NULL DEFAULT '{}',
-           started INTEGER NOT NULL, finished INTEGER);",
+           started INTEGER NOT NULL, finished INTEGER);
+         -- M5: Day-0 ZTP enrollment (default-off, token hashed only)
+         CREATE TABLE IF NOT EXISTS ztp_enrollments(
+           id INTEGER PRIMARY KEY, serial TEXT UNIQUE NOT NULL,
+           mac TEXT NOT NULL DEFAULT '',
+           device_id INTEGER, device_name TEXT NOT NULL DEFAULT '',
+           site TEXT NOT NULL DEFAULT '', country TEXT NOT NULL DEFAULT '',
+           role TEXT NOT NULL DEFAULT '', vendor TEXT NOT NULL DEFAULT '',
+           os_family TEXT NOT NULL DEFAULT '',
+           template_id INTEGER, template_version INTEGER,
+           selector_json TEXT NOT NULL DEFAULT '{}',
+           bootstrap_cred_ref TEXT NOT NULL DEFAULT '',
+           state TEXT NOT NULL DEFAULT 'expected',
+           allowlisted INTEGER NOT NULL DEFAULT 1,
+           config_hash TEXT NOT NULL DEFAULT '',
+           config_redacted TEXT NOT NULL DEFAULT '',
+           secret_refs_json TEXT NOT NULL DEFAULT '[]',
+           claim_receipt_hash TEXT NOT NULL DEFAULT '',
+           token_hash TEXT NOT NULL DEFAULT '',
+           token_issued_at INTEGER, token_expires_at INTEGER,
+           token_used_at INTEGER,
+           callback_token_hash TEXT NOT NULL DEFAULT '',
+           callback_expires_at INTEGER, callback_used_at INTEGER,
+           claimed_at INTEGER, confirmed_by TEXT NOT NULL DEFAULT '',
+           confirmed_at INTEGER, delivered_at INTEGER, enrolled_at INTEGER,
+           rotation_state TEXT NOT NULL DEFAULT '',
+           reject_reason TEXT NOT NULL DEFAULT '',
+           created_by TEXT NOT NULL, created INTEGER NOT NULL,
+           updated INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS ztp_attempts(
+           id INTEGER PRIMARY KEY, enrollment_id INTEGER,
+           serial TEXT NOT NULL DEFAULT '', mac TEXT NOT NULL DEFAULT '',
+           source_ip TEXT NOT NULL DEFAULT '', action TEXT NOT NULL,
+           result TEXT NOT NULL, alert INTEGER NOT NULL DEFAULT 0,
+           detail TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL);",
     )
     .expect("init schema");
     // M2 device columns (migration for M1 databases; collection default-OFF)

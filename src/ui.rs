@@ -1,10 +1,10 @@
-//! Embedded GUI (no CDN). M4 screens (push plans + executions via
-//! RunForge); M5 ZTP nav shows an honest placeholder. GUI is only an
+//! Embedded GUI (no CDN). M5 screens incl. Day-0 ZTP enrollment
+//! (default-off). GUI is only an
 //! API client — every action is /api/*. Approval != execution != verified.
 
 pub const INDEX_HTML: &str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ForgeCTM — Configuration Template Management (M4)</title>
+<title>ForgeCTM — Configuration Template Management (M5)</title>
 <style>
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,Segoe UI,Arial,sans-serif;background:#f4f6f9;color:#16202e}
 .app{display:flex;min-height:100vh}.side{width:232px;background:#101b2a;color:#dbe6f3;padding:16px 12px;flex:none}
@@ -42,7 +42,7 @@ label{font-size:12px;font-weight:700;color:#475569}.grid2{display:grid;grid-temp
 </style></head><body>
 <div id="login" class="panel" style="display:none">
   <div class="logo" style="color:#16202e">Forge<span style="color:#ff7a1a">CTM</span></div>
-  <p class="muted">M4 — templates, collection, backup, drift, compliance, advisory remediation, push plans via RunForge (approval ≠ execution ≠ verified). Sign in (API auth required; open ≠ unauthenticated).</p>
+  <p class="muted">M5 — templates, collection, backup, drift, compliance, advisory remediation, push plans via RunForge, Day-0 ZTP default-off. Sign in (API auth required; open ≠ unauthenticated).</p>
   <label>Username</label><input id="lu" value="admin">
   <label>Password</label><input id="lp" type="password">
   <button class="btn" onclick="login()">Sign in</button> <span id="lerr" class="muted"></span>
@@ -51,7 +51,7 @@ label{font-size:12px;font-weight:700;color:#475569}.grid2{display:grid;grid-temp
 <div class="app" id="app" style="display:none">
 <aside class="side">
   <div class="logo">Forge<span>CTM</span></div>
-  <div class="sub">Configuration Template Management<br>M4 · templates · collection · backup · drift · compliance · push via RunForge<br>serve = GUI+API · serve --no-ui = API only</div>
+  <div class="sub">Configuration Template Management<br>M5 · templates · collection · backup · drift · compliance · push via RunForge · ZTP<br>serve = GUI+API · serve --no-ui = API only</div>
   <nav class="nav" id="nav"></nav>
   <div class="sub" style="margin-top:16px" id="who"></div>
   <button class="btn2" onclick="logout()">Sign out</button>
@@ -74,8 +74,9 @@ label{font-size:12px;font-weight:700;color:#475569}.grid2{display:grid;grid-temp
   <section class="page" id="p-backups"></section>
   <section class="page" id="p-pushplans"></section>
   <section class="page" id="p-executions"></section>
+  <section class="page" id="p-ztp"></section>
   <section class="page" id="p-placeholder"></section>
-  <p class="muted">ForgeCTM M4 · read-only collection (default-off) · encrypted backups · compliance UNKNOWN never PASS · remediation advisory until an approved push plan · push only via RunForge, never direct SSH · approval ≠ execution ≠ verified</p>
+  <p class="muted">ForgeCTM M5 · read-only collection (default-off) · encrypted backups · compliance UNKNOWN never PASS · remediation advisory until an approved push plan · push only via RunForge, never direct SSH · approval ≠ execution ≠ verified · ZTP default-off, serial = enrollment-by-claim</p>
 </main></div>
 <script>
 let token=localStorage.getItem('fctm_token')||'';
@@ -90,15 +91,15 @@ function logout(){token='';localStorage.removeItem('fctm_token');location.reload
 const NAV=[['Operations',[['overview','Overview'],['devices','Devices'],['drift','Drift'],['executions','Executions']]],
 ['Configuration',[['templates','Templates'],['render','Render Preview'],['variables','Variables'],['backups','Backups'],['pushplans','Push Plans']]],
 ['Assurance',[['compliance','Compliance'],['remediation','Remediation Plans'],['capability','Capability Matrix']]],
-['Provisioning',[['placeholder:Day-0 ZTP:M5','Day-0 ZTP','M5']]],
+['Provisioning',[['ztp','Day-0 ZTP','M5']]],
 ['Platform',[['api','API Explorer'],['audit','Audit'],['settings','Settings & Auth']]]];
 let current='overview';
-const TITLES={pushplans:'Push Plans',executions:'Executions',api:'API Explorer',render:'Render Preview',capability:'Capability Matrix',remediation:'Remediation Plans',settings:'Settings & Auth'};
+const TITLES={pushplans:'Push Plans',executions:'Executions',api:'API Explorer',render:'Render Preview',capability:'Capability Matrix',remediation:'Remediation Plans',settings:'Settings & Auth',ztp:'Day-0 ZTP'};
 function buildNav(){$('nav').innerHTML=NAV.map(([g,items])=>`<div class="grp">${g}</div>`+items.map(([p,label,m])=>
  `<button data-p="${p}" class="${p===current?'on':''}" onclick="go('${p}')">${label}${m?`<span class="m">${m}</span>`:''}</button>`).join('')).join('')}
 async function strip(){try{const h=await api('/api/health');
  const dc=Object.fromEntries((h.drift_latest_by_state||[]).map(r=>[r.state,r.n]));
- $('strip').innerHTML=`<span>API <b class="ok">● ok</b></span><span>DB <b>sqlite-wal</b></span><span>Mode <b>${esc(h.mode)}</b></span><span>Devices <b>${h.devices}</b></span><span>Collection on <b>${h.collection_enabled_devices}</b></span><span>Backups <b>${h.backups}</b></span><span>Drift <b class="warn">${dc.DRIFT||0}</b></span><span>UNKNOWN <b class="unk">${(dc.UNKNOWN||0)+(dc.STALE||0)+(dc.UNSUPPORTED||0)}</b></span><span>Backup key <b class="${h.backup_key_configured?'ok':'warn'}">${h.backup_key_configured?'configured':'MISSING'}</b></span><span>Compliance PASS <b class="ok">${(h.compliance_latest_by_effective_state||{}).PASS||0}</b> FAIL <b class="warn">${(h.compliance_latest_by_effective_state||{}).FAIL||0}</b> UNKNOWN <b class="unk">${((h.compliance_latest_by_effective_state||{}).UNKNOWN||0)+((h.compliance_latest_by_effective_state||{}).STALE||0)+((h.compliance_latest_by_effective_state||{}).UNSUPPORTED||0)}</b> WAIVED <b>${(h.compliance_latest_by_effective_state||{}).WAIVED||0}</b></span><span>Pending approvals <b class="${h.pending_approvals?'warn':''}">${h.pending_approvals??'—'}</b></span><span>Active executions <b>${h.active_executions??'—'}</b></span><span>RunForge <b class="${h.runforge_configured===true?'ok':h.runforge_configured===false?'warn':'unk'}">${h.runforge_configured===true?'configured':h.runforge_configured===false?'NOT configured':'unknown'}</b></span>`}catch(e){$('strip').textContent='status unavailable: '+(e.error||e.status)}}
+ $('strip').innerHTML=`<span>API <b class="ok">● ok</b></span><span>DB <b>sqlite-wal</b></span><span>Mode <b>${esc(h.mode)}</b></span><span>Devices <b>${h.devices}</b></span><span>Collection on <b>${h.collection_enabled_devices}</b></span><span>Backups <b>${h.backups}</b></span><span>Drift <b class="warn">${dc.DRIFT||0}</b></span><span>UNKNOWN <b class="unk">${(dc.UNKNOWN||0)+(dc.STALE||0)+(dc.UNSUPPORTED||0)}</b></span><span>Backup key <b class="${h.backup_key_configured?'ok':'warn'}">${h.backup_key_configured?'configured':'MISSING'}</b></span><span>Compliance PASS <b class="ok">${(h.compliance_latest_by_effective_state||{}).PASS||0}</b> FAIL <b class="warn">${(h.compliance_latest_by_effective_state||{}).FAIL||0}</b> UNKNOWN <b class="unk">${((h.compliance_latest_by_effective_state||{}).UNKNOWN||0)+((h.compliance_latest_by_effective_state||{}).STALE||0)+((h.compliance_latest_by_effective_state||{}).UNSUPPORTED||0)}</b> WAIVED <b>${(h.compliance_latest_by_effective_state||{}).WAIVED||0}</b></span><span>Pending approvals <b class="${h.pending_approvals?'warn':''}">${h.pending_approvals??'—'}</b></span><span>Active executions <b>${h.active_executions??'—'}</b></span><span>RunForge <b class="${h.runforge_configured===true?'ok':h.runforge_configured===false?'warn':'unk'}">${h.runforge_configured===true?'configured':h.runforge_configured===false?'NOT configured':'unknown'}</b></span><span>ZTP <b class="${h.ztp_enabled?'warn':'unk'}">${h.ztp_enabled?'ON':'OFF (default)'}</b> pending claims <b class="${h.ztp_pending_claims?'warn':''}">${h.ztp_pending_claims??'—'}</b>${h.ztp_alerts_24h?' alerts <b class="warn">'+h.ztp_alerts_24h+'</b>':''}</span>`}catch(e){$('strip').textContent='status unavailable: '+(e.error||e.status)}}
 async function go(p){current=p;buildNav();document.querySelectorAll('.page').forEach(e=>e.classList.remove('on'));strip();
  if(p.startsWith('placeholder:')){const[,name,m]=p.split(':');$('title').textContent=name;
   $('subtitle').textContent='Honest placeholder — not implemented in M4.';
@@ -190,6 +191,17 @@ async settings(){$('subtitle').textContent='Auth, tokens, mode.';
  const me=await api('/api/auth/me');const tk=await api('/api/tokens');
  $('p-settings').innerHTML=`<div class="panel"><h2>Signed in</h2><p><b>${esc(me.username)}</b> · role ${esc(me.role)} · via ${esc(me.via)}</p>
  <p class="muted">Modes: <code>forgectm serve</code> GUI+API · <code>forgectm serve --no-ui</code> API only (UI 404). Loopback bind by default; auth on every API route.</p></div>
+ <div class="panel"><h2>Day-0 ZTP (M5, default-off)</h2>
+ <p>Endpoint: ${z.enabled?'<span class="badge b-warn">ENABLED</span>':'<span class="badge b-unk">OFF (default)</span>'} <span class="muted">${esc(z.enabled_source||'')}</span><br>
+ HTTPS bootstrap: <span class="muted">${esc((z.transport||{}).https||'')}</span></p>
+ <div class="note banner-bad"><b>Plain HTTP bootstrap is NOT secure.</b> ${esc((z.transport||{}).warning||'')}</div>
+ <div class="grid2"><div>
+ <label><input type="checkbox" id="zEnabled" ${z.enabled?'checked':''} style="width:auto"> ZTP endpoint enabled</label><br>
+ <label><input type="checkbox" id="zHttpAck" ${z.http_ack_isolated_network?'checked':''} style="width:auto"> I acknowledge plain HTTP only on an isolated provisioning network (not secure)</label>
+ <label>Token TTL secs</label><input id="zTtl" type="number" value="${z.token_ttl_secs??900}"></div><div>
+ <label>Rate limit per IP / min</label><input id="zRateIp" type="number" value="${z.rate_limit_per_ip_per_min??30}">
+ <label>Rate limit global / min</label><input id="zRateG" type="number" value="${z.rate_limit_global_per_min??120}"></div></div>
+ <button class="btn" onclick="saveZtpSettings()">Save ZTP settings (admin)</button> <span id="zMsg" class="muted"></span></div>
  <div class="grid2"><div class="panel"><h2>Change password</h2>
  <label>Current</label><input id="pwOld" type="password"><label>New (≥8)</label><input id="pwNew" type="password">
  <button class="btn" onclick="changePw()">Change</button> <span id="pwMsg" class="muted"></span></div>
@@ -199,7 +211,7 @@ async settings(){$('subtitle').textContent='Auth, tokens, mode.';
 async overview(){$('subtitle').textContent='Middle layer only — ForgeSoT has the data, RunForge runs the push, ForgeCTM owns templates, backup and drift.';
  const h=await api('/api/health');const dc=Object.fromEntries((h.drift_latest_by_state||[]).map(r=>[r.state,r.n]));
  $('p-overview').innerHTML=`<div class="flow"><div class="box"><b>ForgeSoT</b><span>data (import JSON,<br>no live connection yet)</span></div><div class="arr">→</div>
- <div class="box hot"><b>ForgeCTM M4</b><span>templates · render · collection · backup ·<br>drift · compliance · push plans</span></div><div class="arr">→</div>
+ <div class="box hot"><b>ForgeCTM M5</b><span>templates · render · collection · backup ·<br>drift · compliance · push plans · ZTP</span></div><div class="arr">→</div>
  <div class="box"><b>RunForge</b><span>executes approved push plans · rollback<br>approval ≠ execution ≠ verified</span></div><div class="arr">→</div>
  <div class="box"><b>Devices</b><span>SSH show only (default-off);<br>push only via RunForge, never direct</span></div></div>
  ${h.backup_key_configured?'':'<div class="note"><span class="badge b-bad">BACKUP KEY MISSING</span> '+esc(h.backup_key_error||'')+'</div>'}
@@ -212,7 +224,8 @@ async overview(){$('subtitle').textContent='Middle layer only — ForgeSoT has t
  <div class="card"><div class="n">${h.pending_approvals??'—'}</div><div class="l">Push plans pending approval</div></div>
  <div class="card"><div class="n">${h.active_executions??'—'}</div><div class="l">Active RunForge executions</div></div>
  <div class="card"><div class="n">${h.runforge_configured===true?'configured':h.runforge_configured===false?'NOT configured':'unknown'}</div><div class="l">RunForge — push executor (Settings &amp; Auth)</div></div></div>
- <div class="note"><b>M4 scope:</b> M1–M3 plus push plans executed only via RunForge — simulate → request approval → approve → submit → poll → post-check verify, with rollback. <b>Approval ≠ execution ≠ verified.</b> Remediation stays advisory until it becomes an approved push plan. Capability labels stay honest: simulated_fixture_tested is not device-verified.</div>`},
+ <div class="card"><div class="n">${h.ztp_pending_claims??'—'}</div><div class="l">ZTP claims pending owner confirm (endpoint ${h.ztp_enabled?'ON':'OFF default'})</div></div></div>
+ <div class="note"><b>M5 scope:</b> M1–M4 plus Day-0 ZTP enrollment (default-off, owner-confirm first claim, single-use serial-bound token). Push plans executed only via RunForge — simulate → request approval → approve → submit → poll → post-check verify, with rollback. <b>Approval ≠ execution ≠ verified.</b> Remediation stays advisory until it becomes an approved push plan. Capability labels stay honest: simulated_fixture_tested is not device-verified.</div>`},
 async devices(){$('subtitle').textContent='Collection is default-off per device. Click a device for detail, collection config, backups and drift.';
  const j=await api('/api/devices');
  const stBadge=d=>d.collection_enabled?(d.last_collection_status==='ok'?'<span class="badge b-ok">COLLECTED</span>':d.last_collection_status==='failed'?'<span class="badge b-bad">FAILED</span>':'<span class="badge b-warn">ENABLED, NOT COLLECTED</span>'):'<span class="badge b-unk">OFF (default)</span>';
@@ -243,7 +256,7 @@ async backups(){$('subtitle').textContent='AES-256-GCM encrypted, content-addres
  <td><button class="btn2" onclick="viewBackup(${b.id})">View redacted</button> <button class="btn2" onclick="diffBackup(${b.id})">Diff vs prev</button> <button class="btn2" onclick="verifyBackup(${b.id})">Verify restore</button></td></tr>`).join('')||'<tr><td colspan=7 class="muted">No backups yet — enable collection on a device and collect.</td></tr>'}</table>
  <div id="backupOut"></div></div>`},
 async settings(){$('subtitle').textContent='Auth, tokens, collection/backup, RunForge push settings.';
- const me=await api('/api/auth/me');const tk=await api('/api/tokens');const cfg=await api('/api/settings');const rf=cfg.runforge||{};const push=cfg.push||{};
+ const me=await api('/api/auth/me');const tk=await api('/api/tokens');const cfg=await api('/api/settings');const rf=cfg.runforge||{};const push=cfg.push||{};const z=cfg.ztp||{};
  $('p-settings').innerHTML=`<div class="panel"><h2>Signed in</h2><p><b>${esc(me.username)}</b> · role ${esc(me.role)} · via ${esc(me.via)}</p>
  <p class="muted">Modes: <code>forgectm serve</code> GUI+API · <code>forgectm serve --no-ui</code> API only (UI 404). Loopback bind by default; auth on every API route.</p></div>
  <div class="panel"><h2>Collection &amp; backup</h2>
@@ -254,7 +267,7 @@ async settings(){$('subtitle').textContent='Auth, tokens, collection/backup, Run
  <label>Retention keep newest N</label><input id="sKeepN" type="number" value="${cfg.retention_keep_n}"></div>
  <div><label>Retention keep days (0=forever)</label><input id="sKeepDays" type="number" value="${cfg.retention_keep_days}"></div></div>
  <button class="btn" onclick="saveSettings()">Save (admin)</button> <span id="sMsg" class="muted"></span></div>
- <div class="panel"><h2>RunForge push (M4)</h2>
+ <div class="panel"><h2>RunForge push (M5)</h2>
  <p>RunForge: ${rf.configured?'<span class="badge b-ok">CONFIGURED</span>':'<span class="badge b-warn">NOT CONFIGURED</span> <span class="muted">push plans can be built/approved, but submit needs RunForge</span>'}</p>
  <p class="muted">ForgeCTM never pushes directly — RunForge executes approved push plans. Store only a <b>token reference</b> here (e.g. <code>env:RUNFORGE_TOKEN</code> / <code>vault://…</code>), never the token value.</p>
  <div class="grid2"><div>
@@ -352,7 +365,46 @@ async executions(){$('subtitle').textContent='RunForge execution history — an 
  <div class="actions"><button class="btn" onclick="loadExecutions()">Search</button>
  <button class="btn2" onclick="clearExecFilters()">Clear filters</button></div>
  <div id="exOut">loading…</div></div>`;
- await loadExecutions()}
+ await loadExecutions()},
+async ztp(){$('subtitle').textContent='Day-0 ZTP — default-off, owner-confirm first claim, single-use serial-bound token, enroll-then-rotate. Serial/MAC is enrollment-by-claim, not cryptographic identity.';
+ const [st,enr,att,tpls,devs]=await Promise.all([api('/api/ztp/status'),api('/api/ztp/enrollments'),api('/api/ztp/attempts?limit=50'),api('/api/templates'),api('/api/devices')]);
+ const z=st.ztp||{};
+ $('p-ztp').innerHTML=`
+ ${z.enabled?'':'<div class="note"><span class="badge b-unk">ENDPOINT OFF (default)</span> Device claims are refused until an admin enables ZTP in Settings &amp; Auth (or FORGECTM_ZTP_ENABLED=1).</div>'}
+ <div class="note banner-bad"><b>Transport:</b> HTTPS ${esc((z.transport||{}).https||'')}<br><b>Plain HTTP bootstrap is NOT secure</b> — ${z.http_ack_isolated_network?'isolated provisioning network acknowledged by operator.':'HTTP claims are refused until HTTPS is configured or the isolated-network acknowledgement is set in Settings.'} DHCP is out of scope (see docs/ZTP.md).</div>
+ <div class="cards"><div class="card"><div class="n">${st.pending_claims}</div><div class="l">Claims pending owner confirm</div></div>
+ <div class="card"><div class="n">${st.enrolled}</div><div class="l">Enrolled</div></div>
+ <div class="card"><div class="n">${st.alerts_24h}</div><div class="l">Alerts (24h)</div></div>
+ <div class="card"><div class="n">${z.token_ttl_secs}s</div><div class="l">Token TTL (single-use, serial-bound)</div></div></div>
+ <div class="panel"><h2>Enrollments</h2>
+ <table><tr><th>Serial</th><th>MAC</th><th>Device</th><th>State</th><th>Allowlisted</th><th>Config hash</th><th>Rotation</th><th>Actions</th></tr>
+ ${enr.enrollments.map(e=>`<tr><td><code>${esc(e.serial)}</code></td><td>${esc(e.mac||'—')}</td>
+ <td>${esc(e.device_name||(e.device_id?'#'+e.device_id:'—'))}<br><span class="muted">${esc(e.site)} ${esc(e.role)}</span></td>
+ <td><span class="badge ${ztpBadge(e.state)}">${esc(e.state)}</span></td><td>${e.allowlisted?'yes':'<span class="badge b-warn">NO</span>'}</td>
+ <td><code>${e.config_hash?esc(e.config_hash.slice(0,12))+'…':'—'}</code></td><td>${esc(e.rotation_state||'—')}</td>
+ <td><div class="actions">
+ ${e.state==='claimed_pending_confirm'?`<button class="btn" onclick="ztpConfirm(${e.id})">Confirm</button><button class="btn2" onclick="ztpReject(${e.id})">Reject</button>`:''}
+ ${['confirmed','token_issued'].includes(e.state)?`<button class="btn2" onclick="ztpIssue(${e.id},false)">Issue token</button>`:''}
+ ${['config_delivered','enrolled'].includes(e.state)?`<button class="btn2" onclick="ztpIssue(${e.id},true)">Re-confirm + new token</button>`:''}
+ ${!['revoked','rejected'].includes(e.state)?`<button class="btn2" onclick="ztpRevoke(${e.id})">Revoke</button>`:''}
+ <button class="btn2" onclick="ztpDetail(${e.id})">Detail</button></div></td></tr>`).join('')||'<tr><td colspan=8 class="muted">No enrollments — pre-register an expected device below.</td></tr>'}</table>
+ <div id="ztpOut"></div></div>
+ <div class="panel"><h2>Pre-register expected device (serial allowlist)</h2>
+ <div class="grid2"><div>
+ <label>Serial (required)</label><input id="zeSerial" placeholder="EOS-8841-2210">
+ <label>MAC (optional)</label><input id="zeMac" placeholder="aa:bb:cc:dd:ee:ff">
+ <label>Device name</label><input id="zeName" placeholder="spine-07">
+ <label>Site / Role</label><input id="zeSite" placeholder="London"><input id="zeRole" placeholder="spine"></div><div>
+ <label>Vendor / OS family</label><input id="zeVendor" placeholder="Arista"><input id="zeOs" placeholder="EOS">
+ <label>Bootstrap template</label><select id="zeTpl"><option value="">— choose at confirm —</option>${tpls.templates.map(t=>`<option value="${t.id}">${esc(t.name)} (${esc(t.vendor)} ${esc(t.os_family)})</option>`).join('')}</select>
+ <label>Existing device (optional)</label><select id="zeDev"><option value="">— create from name at confirm —</option>${devs.devices.map(d=>`<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select>
+ <label>Bootstrap cred ref (reference only, never plaintext)</label><input id="zeCred" placeholder="vault://ztp/bootstrap or env:NAME"></div></div>
+ <button class="btn" onclick="ztpCreate()">Pre-register</button> <span id="zeMsg" class="muted"></span>
+ <p class="muted">Pre-registration does not skip owner confirmation: the first claim still waits for Confirm above. Collection stays OFF after enrollment until you enable it per device.</p></div>
+ <div class="panel"><h2>Claim attempts &amp; alerts</h2>
+ <table><tr><th>When</th><th>Serial</th><th>Action</th><th>Result</th><th>Source IP</th><th>Detail</th></tr>
+ ${att.attempts.map(x=>`<tr><td>${fmtTime(x.created)}</td><td><code>${esc(x.serial)}</code></td><td>${esc(x.action)}</td>
+ <td>${x.alert?'<span class="badge b-bad">ALERT</span> ':''}${esc(x.result)}</td><td>${esc(x.source_ip)}</td><td class="muted">${esc(x.detail)}</td></tr>`).join('')||'<tr><td colspan=6 class="muted">No attempts yet.</td></tr>'}</table></div>`}
 
 };
 
@@ -400,6 +452,8 @@ async function deviceDetail(id){try{const d=await api('/api/devices/'+id);const 
  ${d.compliance&&d.compliance.results.length?`<table><tr><th>Rule</th><th>Severity</th><th>State</th><th>Reason</th></tr>
  ${d.compliance.results.map(r=>`<tr><td>${esc(r.rule_name)}</td><td>${esc(r.severity)}</td><td><span class="badge ${compBadge(r.effective_state)}">${esc(r.effective_state)}</span></td><td class="muted">${esc(r.reason)}</td></tr>`).join('')}</table>`
  :'<p class="muted">Not evaluated yet — UNKNOWN, never compliant. <button class="btn2" onclick="evaluateDevice('+d.id+')">Evaluate now</button></p>'}
+ <h3>ZTP enrollment</h3>
+ ${d.ztp_enrollment?`<p>Serial <code>${esc(d.ztp_enrollment.serial)}</code> · <span class="badge ${ztpBadge(d.ztp_enrollment.state)}">${esc(d.ztp_enrollment.state)}</span> ${d.ztp_enrollment.rotation_state?'· rotation: <b>'+esc(d.ztp_enrollment.rotation_state)+'</b>':''} <a href="#" onclick="go('ztp');return false">open Day-0 ZTP</a></p>`:'<p class="muted">No ZTP enrollment for this device. <a href="#" onclick="go(\'ztp\');return false">Pre-register in Day-0 ZTP</a></p>'}
  <h3>Backup history</h3><table><tr><th>Version</th><th>Collected</th><th>By</th><th>Hash</th></tr>
  ${bk.backups.map(b=>`<tr><td>v${b.version}</td><td>${new Date(b.created*1000).toLocaleString()}</td><td>${esc(b.collected_by)}</td><td><code>${esc(b.blob_hash.slice(0,16))}…</code></td></tr>`).join('')||'<tr><td colspan=4 class="muted">No backups.</td></tr>'}</table></div>`;
  $('devDetail').scrollIntoView({behavior:'smooth'})}catch(e){alert(e.error||JSON.stringify(e))}}
@@ -554,6 +608,29 @@ async function putVars(){try{await api(`/api/variables/${$('vScope').value}/${en
 async function changePw(){try{await api('/api/auth/change-password','POST',{current_password:$('pwOld').value,new_password:$('pwNew').value});$('pwMsg').textContent='changed ✓'}catch(e){$('pwMsg').textContent=e.error||'failed'}}
 async function makeToken(){try{const j=await api('/api/tokens','POST',{name:$('tkName').value});
  $('tkOut').innerHTML=`<div class="note">Shown once — store in your vault:<pre>${esc(j.token)}</pre></div>`}catch(e){alert(e.error||JSON.stringify(e))}}
+
+const ztpBadge=s=>({enrolled:'b-ok',confirmed:'b-info',token_issued:'b-info',config_delivered:'b-info',claimed_pending_confirm:'b-warn',expected:'b-unk',rejected:'b-bad',expired:'b-unk',revoked:'b-bad'}[s]||'b-unk');
+async function ztpCreate(){try{const body={serial:$('zeSerial').value,mac:$('zeMac').value,device_name:$('zeName').value,site:$('zeSite').value,role:$('zeRole').value,vendor:$('zeVendor').value,os_family:$('zeOs').value,bootstrap_cred_ref:$('zeCred').value};
+ if($('zeTpl').value)body.template_id=+$('zeTpl').value; if($('zeDev').value)body.device_id=+$('zeDev').value;
+ await api('/api/ztp/enrollments','POST',body);go('ztp')}catch(e){$('zeMsg').textContent=e.error||JSON.stringify(e)}}
+async function ztpConfirm(id){try{const j=await api('/api/ztp/enrollments/'+id+'/confirm','POST',{});
+ alert('Confirmed. Bootstrap config hash pinned: '+(j.rendered.config_hash||'').slice(0,16)+'… Device polls claim/status for its single-use token.');go('ztp')}
+ catch(e){alert('Confirm failed: '+(e.error||JSON.stringify(e))+' — assign template/device via API if missing')}}
+async function ztpReject(id){const reason=prompt('Reject reason:');if(reason===null)return;
+ try{await api('/api/ztp/enrollments/'+id+'/reject','POST',{reason});go('ztp')}catch(e){alert(e.error||JSON.stringify(e))}}
+async function ztpRevoke(id){if(!confirm('Revoke enrollment and its tokens?'))return;
+ try{await api('/api/ztp/enrollments/'+id+'/revoke','POST',{});go('ztp')}catch(e){alert(e.error||JSON.stringify(e))}}
+async function ztpIssue(id,reconfirm){try{const j=await api('/api/ztp/enrollments/'+id+'/issue-token','POST',{reconfirm});
+ $('ztpOut').innerHTML=`<div class="note"><b>Token shown once</b> (single-use, serial-bound, expires ${fmtTime(j.expires_at)}):<pre>${esc(j.token)}</pre>Give it to the device over a trusted channel only.</div>`;strip()}
+ catch(e){alert(e.error||JSON.stringify(e))}}
+async function ztpDetail(id){try{const j=await api('/api/ztp/enrollments/'+id);const e=j.enrollment;
+ $('ztpOut').innerHTML=`<div class="note"><h3>${esc(e.serial)} — ${esc(e.state)}</h3>
+ <p class="muted">Allowlisted: ${e.allowlisted?'yes':'NO'} · confirmed by ${esc(e.confirmed_by||'—')} · config hash <code>${esc(e.config_hash||'—')}</code> · rotation ${esc(e.rotation_state||'—')}</p>
+ <h3>Bootstrap config preview (redacted)</h3><pre>${esc(e.config_preview_redacted||'(not rendered yet — confirm the claim)')}</pre>
+ <h3>Attempts</h3><pre>${esc((e.attempts||[]).map(x=>new Date(x.created*1000).toISOString()+' '+x.action+' '+x.result+(x.alert?' ALERT':'')+' '+x.detail).join('\n')||'none')}</pre></div>`}
+ catch(e){alert(e.error||JSON.stringify(e))}}
+async function saveZtpSettings(){try{await api('/api/settings','PUT',{ztp_enabled:$('zEnabled').checked,ztp_http_ack_isolated_network:$('zHttpAck').checked,ztp_token_ttl_secs:+$('zTtl').value,ztp_rate_limit_per_ip_per_min:+$('zRateIp').value,ztp_rate_limit_global_per_min:+$('zRateG').value});
+ $('zMsg').textContent='saved ✓';strip()}catch(e){$('zMsg').textContent=e.error||'failed (admin only)'}}
 async function boot(){if(!token){$('login').style.display='';return}
  try{const me=await api('/api/auth/me');$('login').style.display='none';$('app').style.display='';
  $('who').textContent=me.username+' · '+me.role;buildNav();go('overview')}

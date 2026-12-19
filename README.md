@@ -1,7 +1,7 @@
 # ForgeCTM — Configuration Template Management
 
 Owner: Deepak Singh · Contributor: Muse (agent)
-License: Apache-2.0 · Status: **M4 built** (plan v2, 3/3 agreed
+License: Apache-2.0 · Status: **M5 built — agreed plan M1–M5 complete** (plan v2, 3/3 agreed
 Muse + Qwen4-Max + ChatGPT; POC approved as final UI direction)
 
 ForgeCTM is the missing middle layer between a Source of Truth and
@@ -22,7 +22,7 @@ It does not replace NetBox/Nautobot (data) or Semaphore/AWX
 (execution). Like the rest of the family: **one Rust binary +
 SQLite, with GUI or without GUI, full API either way.**
 
-## What M1+M2+M3+M4 do (this release)
+## What M1–M5 do (this release)
 
 - Templates: create/edit with **versioning**, Jinja2-compatible
   rendering (minijinja, documented subset — see
@@ -91,8 +91,24 @@ SQLite, with GUI or without GUI, full API either way.**
   distinctly. Capability matrix migrated from intent-to-config
   (single authoritative source, labels/provenance preserved;
   `generated` ≠ device-verified).
-- Full API + OpenAPI; GUI is only an API client. Auth on every API
-  route; audit log with actor; roles admin/operator/viewer.
+- **Day-0 ZTP (M5)**: endpoint **default-off**, rate-limited
+  (per-IP + global, 429 loud), serial allowlist pre-registration,
+  **owner-confirm on first claim** (non-allowlisted claims alert),
+  single-use short-TTL **serial-bound token stored hashed only**,
+  bootstrap config rendered + hash-pinned at confirm with secret
+  refs only (no long-lived secrets), delivered once, enrolled
+  callback, then **pending credential rotation** (not automatic;
+  collection stays off until explicitly enabled). Transport:
+  optional **HTTPS bootstrap listener** (operator cert/key, device
+  routes only) or plain HTTP only with explicit
+  isolated-provisioning-network acknowledgement — HTTP is never
+  called secure. Serial/MAC is enrollment-by-claim, not
+  cryptographic identity. DHCP out of scope. See
+  [docs/ZTP.md](docs/ZTP.md).
+- Full API + OpenAPI; GUI is only an API client. Auth on every
+  operator API route; device ZTP routes are a separate namespace
+  with token/receipt auth only; audit log with actor; roles
+  admin/operator/approver/viewer.
 
 ## Milestones (owner-gated)
 
@@ -101,10 +117,11 @@ SQLite, with GUI or without GUI, full API either way.**
 | M1 | Templates, variables, render, diff | built |
 | M2 | Read-only collection, encrypted backup, drift | built |
 | M3 | Compliance rules, advisory remediation | built |
-| M4 | Push via RunForge, approval, rollback | **this release** |
-| M5 | Day-0 ZTP | not built |
+| M4 | Push via RunForge, approval, rollback | built |
+| M5 | Day-0 ZTP | **this release** |
 
-GUI nav item for M5 (ZTP) shows an honest placeholder, never fake data.
+Agreed plan v2 milestones M1–M5 are now all built (fixture-tested;
+real-device/lab verification still owed — see Honest labels).
 
 ## Run it (simple steps)
 
@@ -156,7 +173,7 @@ curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/render \
   -d '{"template_id":1,"device_id":1}'
 ```
 
-81 API routes (see `/api/docs`). Unauthenticated API = 401.
+94 API routes (see `/api/docs`). Unauthenticated operator API = 401; ZTP device routes need claim receipt/token.
 
 ```bash
 # enable + collect (M2)
@@ -166,6 +183,13 @@ curl -H "Authorization: Bearer $TOKEN" -X PUT localhost:8640/api/devices/1/colle
 curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/devices/1/collect -d '{}'
 curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/drift -d '{"device_id":1}'
 curl -H "Authorization: Bearer $TOKEN" "localhost:8640/api/search?q=ntp"
+
+# Day-0 ZTP (M5): enable in Settings or FORGECTM_ZTP_ENABLED=1;
+# HTTPS preferred (FORGECTM_ZTP_TLS_CERT/KEY, port 8643), HTTP only
+# with isolated-network acknowledgement. See docs/ZTP.md.
+curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/ztp/enrollments \
+  -d '{"serial":"EOS-1111","device_name":"spine-07","template_id":1}'
+curl -X POST localhost:8640/ztp/v1/claim -d '{"serial":"EOS-1111"}'   # device side
 
 # compliance + advisory remediation (M3)
 curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/compliance/evaluate \
@@ -177,7 +201,7 @@ curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/remediation-pl
 
 ## Honest labels
 
-- **Implemented + tested (M1+M2+M3+M4):** both serve modes, auth/RBAC,
+- **Implemented + tested (M1–M5):** both serve modes, auth/RBAC,
   template CRUD+versioning, layered variables, selectors,
   minijinja render + ipaddr filters, secret-ref redaction/rejection,
   validation, capability matrix + loud check, diff redaction,
@@ -196,8 +220,12 @@ curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/remediation-pl
   invalidation, waves + abort threshold, post-check verification,
   rollback plan flow, RunForge-unconfigured loud state, no
   direct-push route — all against fake-device +
-  `scripts/fake_runforge.py` fixtures. Evidence: corpus parity +
-  M2/M3/M4 tests + all four E2E scripts (below).
+  `scripts/fake_runforge.py` fixtures; M5 ZTP claim/confirm/token/
+  config/callback flow, replay+expiry+rate-limit refusal, token
+  hashed-only DB scan, operator/device auth separation, HTTPS
+  bootstrap listener — against a fake-device HTTP/HTTPS flow.
+  Evidence: corpus parity + M2/M3/M4/M5 tests + all five E2E
+  scripts (below).
 - **Simulated / reference-only:** secret resolution (no live vault;
   `vault://` refs fail loudly; executor resolves refs at apply
   time), ForgeSoT integration (import JSON only), RunForge
@@ -213,17 +241,20 @@ curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/remediation-pl
   support; EOS/IOS paging behaviour on exec channels, Junos
   display-set completeness, key-auth against real devices),
   Dockerfile (not build-verified), IPv6 ipaddr filters, load/scale,
-  TLS termination (reverse proxy in front; loopback default).
+  real DHCP/vendor ZTP agents, GUI/API TLS termination (reverse
+  proxy in front; loopback default; ZTP bootstrap has its own
+  optional HTTPS listener).
 
 ## Test it yourself
 
 ```bash
-cargo test                      # corpus parity gate + M2/M3/M4 unit/fake-SSH tests
+cargo test                      # corpus parity gate + M2/M3/M4/M5 unit/fake-SSH tests
 cargo build --release
 python3 scripts/e2e.py          # M1: boots GUI + --no-ui, full API flow
 python3 scripts/e2e_m2.py       # M2: fake device, collect/backup/drift/search
 python3 scripts/e2e_m3.py       # M3: rules/waivers/advisory plans, both modes
 python3 scripts/e2e_m4.py       # M4: push plans, fake RunForge, waves/rollback
+python3 scripts/e2e_m5.py       # M5: ZTP claim/confirm/token/config/callback + HTTPS
 python3 scripts/hooks/check.py --staged   # credential/include audit
 ```
 
@@ -235,8 +266,9 @@ python3 scripts/hooks/check.py --staged   # credential/include audit
 `src/normalize.rs` masking/normalization/drift ·
 `src/compliance.rs` rules/evaluation/waivers logic/advisory remediation ·
 `src/push.rs` plan binding/lifecycle/waves/SoD logic ·
+`src/ztp.rs` ZTP state machine/token/rate-limit logic ·
 `src/capability.rs` + `data/capability-matrix.json` migrated matrix ·
 `src/ui.rs` embedded GUI (no CDN) · `src/db.rs` SQLite ·
-`tests/corpus_parity.rs` M1 corpus · `tests/m2.rs` + `tests/m3.rs` + `tests/m4.rs` ·
+`tests/corpus_parity.rs` M1 corpus · `tests/m2.rs` + `tests/m3.rs` + `tests/m4.rs` + `tests/m5.rs` ·
 `scripts/e2e.py` + `scripts/e2e_m2.py` + `scripts/e2e_m3.py` + `scripts/e2e_m4.py` ·
 `scripts/fake_runforge.py` executor fixture · `docs/RUNFORGE-HANDOFF.md` · `CHANGELOG.md`
