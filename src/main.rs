@@ -21,6 +21,7 @@ use forgectm::normalize;
 use forgectm::push;
 use forgectm::render;
 use forgectm::ui;
+use forgectm::witness;
 use forgectm::ztp;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -3263,6 +3264,8 @@ fn push_plan_detail(conn: &rusqlite::Connection, id: i64) -> Option<Value> {
          LEFT JOIN devices d ON d.id=e.device_id WHERE e.plan_id=?1 ORDER BY e.id",
         &[&id],
     ));
+    p["witness"] = witness_public(conn, id);
+    p["gate_label"] = p["witness"]["gate_label"].clone();
     p["simulated_capability_ack_required"] = json!(true);
     p["capability_label"] = json!(push::CAPABILITY_LABEL);
     p["approval_execution_verified_note"] =
@@ -3460,6 +3463,811 @@ async fn runforge_http(
     let parsed: Value = serde_json::from_str(&decoded)
         .unwrap_or_else(|_| json!({"raw": render::redact_config(&decoded)}));
     Ok((status, parsed))
+}
+
+// ---------- ForgeWitness adapter (thin, optional, fail-closed) ----------
+// Attach a check pack to a push plan; pre-check gates submit,
+// post-check gates complete (E1). No pack = built-in gates only,
+// labelled. Adapter down/timeout = UNKNOWN, gate closed, no silent
+// fallback. Evidence by reference only. No auto-rollback/ticket.
+
+fn witness_config(conn: &rusqlite::Connection) -> Value {
+    let get = |key: &str, env: &str| {
+        std::env::var(env)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| db::get_setting(conn, key))
+            .unwrap_or_default()
+    };
+    let base_url = get("forgewitness_base_url", "FORGECTM_FORGEWITNESS_URL");
+    let token_ref = get("forgewitness_token_ref", "FORGECTM_FORGEWITNESS_TOKEN_REF");
+    let timeout_secs: i64 = std::env::var("FORGECTM_FORGEWITNESS_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .or_else(|| {
+            db::get_setting(conn, "forgewitness_timeout_secs")
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(10)
+        .clamp(1, 60);
+    json!({
+        "base_url": base_url, "token_ref": token_ref,
+        "timeout_secs": timeout_secs,
+        "configured": !base_url.is_empty() && !token_ref.is_empty(),
+        "contract": witness::CONTRACT,
+        "auth": "Bearer service token resolved from env:NAME reference only, never stored/logged",
+        "tested": "mock/fixture-tested against scripts/fake_forgewitness.py; NOT tested against a real ForgeWitness/device yet",
+    })
+}
+
+fn resolve_witness_token(token_ref: &str) -> Result<String, String> {
+    witness::validate_token_ref(token_ref)?;
+    let name = token_ref.strip_prefix("env:").unwrap_or("");
+    std::env::var(name)
+        .map_err(|_| format!("forgewitness token env var {name} not set"))
+}
+
+/// Minimal HTTP/1.1 JSON client for ForgeWitness (http only, like
+/// RunForge; https is a loud unsupported). Errors never carry the
+/// token. Any failure is mapped by callers to UNKNOWN/gate-closed.
+async fn witness_http(
+    cfg: &Value,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<(u16, Value), String> {
+    let base = cfg["base_url"].as_str().unwrap_or("").trim_end_matches('/');
+    witness::validate_base_url(base)?;
+    let rest = base
+        .strip_prefix("http://")
+        .ok_or("forgewitness_base_url must be http://")?;
+    let hostport = rest.split('/').next().unwrap_or("").to_string();
+    if hostport.is_empty() {
+        return Err("forgewitness_base_url has no host".into());
+    }
+    let token = resolve_witness_token(cfg["token_ref"].as_str().unwrap_or(""))?;
+    let timeout = std::time::Duration::from_secs(
+        cfg["timeout_secs"].as_i64().unwrap_or(10).clamp(1, 60) as u64,
+    );
+    let payload = body.map(|b| b.to_string()).unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n\r\n{payload}",
+        payload.len()
+    );
+    let stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&hostport))
+        .await
+        .map_err(|_| format!("forgewitness connect timeout to {hostport}"))?
+        .map_err(|e| format!("forgewitness unreachable at {hostport}: {e}"))?;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = stream;
+    tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| "forgewitness write timeout".to_string())?
+        .map_err(|e| format!("forgewitness write failed: {e}"))?;
+    let mut raw = Vec::new();
+    tokio::time::timeout(timeout, stream.read_to_end(&mut raw))
+        .await
+        .map_err(|_| "forgewitness read timeout".to_string())?
+        .map_err(|e| format!("forgewitness read failed: {e}"))?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, body_text) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "forgewitness response malformed".to_string())?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let decoded = if head.to_lowercase().contains("transfer-encoding: chunked") {
+        let mut out = String::new();
+        let mut rest = body_text;
+        loop {
+            let Some((size_line, after)) = rest.split_once("\r\n") else { break };
+            let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else { break };
+            if size == 0 || after.len() < size {
+                break;
+            }
+            out.push_str(&after[..size]);
+            rest = after[size..].strip_prefix("\r\n").unwrap_or(&after[size..]);
+        }
+        out
+    } else {
+        body_text.to_string()
+    };
+    let parsed: Value = serde_json::from_str(&decoded)
+        .unwrap_or_else(|_| json!({"raw": render::redact_config(&decoded)}));
+    Ok((status, parsed))
+}
+
+fn witness_row(conn: &rusqlite::Connection, plan_id: i64) -> Option<Value> {
+    db::rows_to_json(
+        conn,
+        "SELECT * FROM push_plan_witness WHERE plan_id=?1",
+        &[&plan_id],
+    )
+    .into_iter()
+    .next()
+}
+
+fn witness_attached(row: &Option<Value>) -> bool {
+    row.as_ref()
+        .map(|r| s(r, "state") == "attached")
+        .unwrap_or(false)
+}
+
+fn witness_ack_for(row: &Value, stage: &str) -> bool {
+    row["warning_ack"][stage]["actor"]
+        .as_str()
+        .map(|a| !a.is_empty())
+        .unwrap_or(false)
+}
+
+/// Public witness block for plan detail / GUI. References and
+/// verdicts only — no raw evidence, no token.
+fn witness_public(conn: &rusqlite::Connection, plan_id: i64) -> Value {
+    let cfg = witness_config(conn);
+    let row = witness_row(conn, plan_id);
+    let Some(r) = row else {
+        return json!({
+            "attached": false, "state": "none",
+            "gate_label": witness::GATE_LABEL_BUILTIN,
+            "contract": witness::CONTRACT,
+            "config": {"configured": cfg["configured"], "base_url": cfg["base_url"],
+                       "tested": cfg["tested"]},
+            "note": "no ForgeWitness pack attached: ForgeCTM built-in gates only",
+        });
+    };
+    let attached = s(&r, "state") == "attached";
+    let stage_block = |prefix: &str| {
+        let checked = r[format!("{prefix}_checked_at")].as_i64();
+        json!({
+            "run_id": r[format!("{prefix}_run_id")],
+            "runs": r[format!("{prefix}_runs")],
+            "verdict": r[format!("{prefix}_verdict")],
+            "checked_at": checked,
+            "fresh": checked.map(|c| witness::is_fresh(
+                c, r["freshness_ttl_secs"].as_i64().unwrap_or(3600), db::now())),
+            "evidence_ref": r[format!("{prefix}_evidence_ref")],
+            "warning_ack": r["warning_ack"][prefix],
+            "gate_allowed": witness::gate_allows(
+                &s(&r, &format!("{prefix}_verdict")), witness_ack_for(&r, prefix)),
+        })
+    };
+    json!({
+        "attached": attached, "state": r["state"],
+        "gate_label": if attached { witness::GATE_LABEL_ATTACHED } else { witness::GATE_LABEL_BUILTIN },
+        "contract": witness::CONTRACT,
+        "pack_id": r["pack_id"], "pack_version": r["pack_version"],
+        "pack_hash": r["pack_hash"],
+        "intent_snapshot": r["intent"], "intent_hash": r["intent_hash"],
+        "device_map": r["device_map"],
+        "freshness_ttl_secs": r["freshness_ttl_secs"],
+        "pre": stage_block("pre"), "post": stage_block("post"),
+        "attached_by": r["attached_by"], "attached_at": r["attached_at"],
+        "detached_by": r["detached_by"], "detached_at": r["detached_at"],
+        "detach_reason": r["detach_reason"],
+        "config": {"configured": cfg["configured"], "base_url": cfg["base_url"],
+                   "tested": cfg["tested"]},
+        "note": if attached {
+            "pre-check gates submit, post-check gates complete; UNKNOWN/adapter-down blocks; evidence by reference only"
+        } else {
+            "detached: ForgeCTM built-in gates only (explicit audited escape)"
+        },
+    })
+}
+
+fn witness_unavailable(kind: &str, msg: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"error": msg, "kind": kind, "verdict": "UNKNOWN",
+                    "gate_allowed": false,
+                    "note": "adapter down/timeout/unconfigured = UNKNOWN, gate closed, no silent fallback"})),
+    )
+        .into_response()
+}
+
+async fn witness_get(State(st): State<AppState>, AxPath(id): AxPath<i64>) -> Response {
+    let conn = st.db.0.lock().unwrap();
+    if push_plan_row(&conn, id).is_none() {
+        return err(StatusCode::NOT_FOUND, "push plan not found");
+    }
+    Json(json!({"plan_id": id, "witness": witness_public(&conn, id)})).into_response()
+}
+
+async fn witness_attach(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !["admin", "operator", "approver"].contains(&a.role.as_str()) {
+        return err(StatusCode::FORBIDDEN, "attach requires operator/approver/admin");
+    }
+    let pack_id = s(&body, "pack_id");
+    if pack_id.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "pack_id required");
+    }
+    let intent = body.get("intent").cloned().unwrap_or_else(|| json!({}));
+    let intent_hash = match witness::intent_hash(&intent) {
+        Ok(h) => h,
+        Err(e) => return err(StatusCode::BAD_REQUEST, &e),
+    };
+    let freshness = body["freshness_ttl_secs"]
+        .as_i64()
+        .unwrap_or(witness::DEFAULT_FRESHNESS_TTL_SECS)
+        .clamp(60, 86400);
+    let device_map = body.get("device_map").cloned().unwrap_or_else(|| json!({}));
+    let (plan, existing, cfg) = {
+        let conn = st.db.0.lock().unwrap();
+        let Some(plan) = push_plan_row(&conn, id) else {
+            return err(StatusCode::NOT_FOUND, "push plan not found");
+        };
+        (plan, witness_row(&conn, id), witness_config(&conn))
+    };
+    let state = s(&plan, "state");
+    if !["draft", "simulation", "awaiting_approval", "approved"].contains(&state.as_str()) {
+        return err(
+            StatusCode::CONFLICT,
+            &format!("cannot attach/change pack in plan state {state}"),
+        );
+    }
+    if !cfg["configured"].as_bool().unwrap_or(false) {
+        return witness_unavailable(
+            "witness_unconfigured",
+            "ForgeWitness not configured (base_url + env: token ref); pack not attached",
+        );
+    }
+    // Verify the pack pin against ForgeWitness itself; down = no attach.
+    let pack = match witness_http(&cfg, "GET", &format!("/api/packs/{pack_id}"), None).await {
+        Ok((200, v)) => v,
+        Ok((status, v)) => {
+            return witness_unavailable(
+                "witness_unavailable",
+                &format!("ForgeWitness pack lookup HTTP {status}: {}", v["error"].as_str().unwrap_or("")),
+            )
+        }
+        Err(e) => return witness_unavailable("witness_unavailable", &e),
+    };
+    let pack_version = pack["version"].as_i64();
+    let pack_hash = s(&pack, "hash");
+    if pack_hash.is_empty() {
+        return witness_unavailable("witness_unavailable", "ForgeWitness pack has no hash");
+    }
+    if let Some(want) = body["pack_hash"].as_str() {
+        if want != pack_hash {
+            return err(StatusCode::CONFLICT, "pack_hash mismatch vs ForgeWitness");
+        }
+    }
+    if let Some(want) = body["pack_version"].as_i64() {
+        if Some(want) != pack_version {
+            return err(StatusCode::CONFLICT, "pack_version mismatch vs ForgeWitness");
+        }
+    }
+    let same_pin = witness_attached(&existing)
+        && existing.as_ref().map(|r| {
+            s(r, "pack_id") == pack_id
+                && s(r, "pack_hash") == pack_hash
+                && s(r, "intent_hash") == intent_hash
+        }).unwrap_or(false);
+    let conn = st.db.0.lock().unwrap();
+    // Re-check state under lock (approval may have raced the fetch).
+    let plan = push_plan_row(&conn, id).unwrap_or(json!({}));
+    let state_now = s(&plan, "state");
+    let now = db::now();
+    let upsert = |conn: &rusqlite::Connection, clear: bool| {
+        let _ = conn.execute(
+            "INSERT INTO push_plan_witness(plan_id,state,pack_id,pack_version,pack_hash,
+               intent_json,intent_hash,device_map_json,freshness_ttl_secs,gate_label,
+               attached_by,attached_at,detached_by,detached_at,detach_reason,updated)
+             VALUES(?1,'attached',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'',NULL,'',?11)
+             ON CONFLICT(plan_id) DO UPDATE SET state='attached',pack_id=?2,
+               pack_version=?3,pack_hash=?4,intent_json=?5,intent_hash=?6,
+               device_map_json=?7,freshness_ttl_secs=?8,gate_label=?9,
+               attached_by=?10,attached_at=?11,detached_by='',detached_at=NULL,
+               detach_reason='',updated=?11",
+            rusqlite::params![
+                id, pack_id, pack_version, pack_hash, intent.to_string(), intent_hash,
+                device_map.to_string(), freshness, witness::GATE_LABEL_ATTACHED,
+                a.username, now
+            ],
+        );
+        if clear {
+            let _ = conn.execute(
+                "UPDATE push_plan_witness SET pre_run_id='',pre_runs_json='[]',pre_verdict='',
+                   pre_checked_at=NULL,pre_evidence_ref_json='{}',post_run_id='',
+                   post_runs_json='[]',post_verdict='',post_checked_at=NULL,
+                   post_evidence_ref_json='{}',warning_ack_json='{}' WHERE plan_id=?1",
+                rusqlite::params![id],
+            );
+        }
+    };
+    if state_now == "approved" && witness_attached(&existing) && !same_pin {
+        // Pack/intent change after approval invalidates the plan.
+        upsert(&conn, true);
+        push_event(
+            &conn, id, None, "witness_pack_changed_after_approval", &a.username,
+            &json!({"pack_id": pack_id, "pack_version": pack_version,
+                    "pack_hash": pack_hash, "intent_hash": intent_hash,
+                    "note": "pack change after approval invalidates plan; create/re-approve a new plan"}),
+        );
+        let _ = transition_plan(&conn, id, "invalidated", &a.username,
+            &json!({"reason": "forgewitness pack changed after approval"}));
+        let mut detail = push_plan_detail(&conn, id).unwrap_or(json!({}));
+        detail["error"] = json!("pack change after approval: plan invalidated");
+        detail["kind"] = json!("witness_pack_changed_after_approval");
+        return (StatusCode::CONFLICT, Json(detail)).into_response();
+    }
+    if !["draft", "simulation", "awaiting_approval", "approved"].contains(&state_now.as_str()) {
+        return err(StatusCode::CONFLICT, "plan state changed during attach");
+    }
+    upsert(&conn, !same_pin);
+    push_event(
+        &conn, id, None, "witness_attached", &a.username,
+        &json!({"pack_id": pack_id, "pack_version": pack_version,
+                "pack_hash": pack_hash, "intent_hash": intent_hash,
+                "freshness_ttl_secs": freshness, "contract": witness::CONTRACT}),
+    );
+    Json(push_plan_detail(&conn, id).unwrap_or(json!({}))).into_response()
+}
+
+/// Run one stage (pre|post) against ForgeWitness for the plan's
+/// targets (or one device). Idempotent per pinned submission.
+/// Returns (aggregate verdict, runs). Adapter failure per target
+/// maps to UNKNOWN for that target — never a silent pass.
+async fn witness_run_stage(
+    st: &AppState,
+    plan_id: i64,
+    stage: &str,
+    actor: &str,
+    only_device: Option<i64>,
+) -> Result<(String, Vec<Value>), Response> {
+    let (plan, row, cfg, targets) = {
+        let conn = st.db.0.lock().unwrap();
+        let Some(plan) = push_plan_row(&conn, plan_id) else {
+            return Err(err(StatusCode::NOT_FOUND, "push plan not found"));
+        };
+        let row = witness_row(&conn, plan_id);
+        if !witness_attached(&row) {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "no ForgeWitness pack attached (built-in-gates-only)",
+            ));
+        }
+        let targets: Vec<Value> = push_targets(&conn, plan_id)
+            .into_iter()
+            .filter(|t| only_device.map(|d| t["device_id"].as_i64() == Some(d)).unwrap_or(true))
+            .collect();
+        (plan, row.unwrap(), witness_config(&conn), targets)
+    };
+    let _ = &plan;
+    if !cfg["configured"].as_bool().unwrap_or(false) {
+        // Record UNKNOWN so the gate visibly closes.
+        let conn = st.db.0.lock().unwrap();
+        let _ = conn.execute(
+            &format!(
+                "UPDATE push_plan_witness SET {stage}_verdict='UNKNOWN', {stage}_checked_at=?1, updated=?1 WHERE plan_id=?2"
+            ),
+            rusqlite::params![db::now(), plan_id],
+        );
+        push_event(&conn, plan_id, None, &format!("witness_{stage}_unknown"), actor,
+            &json!({"reason": "forgewitness unconfigured", "verdict": "UNKNOWN"}));
+        return Ok(("UNKNOWN".into(), vec![]));
+    }
+    let base_url = cfg["base_url"].as_str().unwrap_or("").to_string();
+    let mut runs = vec![];
+    let mut verdicts = vec![];
+    for t in &targets {
+        let device_id = t["device_id"].as_i64().unwrap_or(0);
+        let device_name = s(t, "device_name");
+        let exec_id = if stage == "post" { s(t, "runforge_execution_id") } else { String::new() };
+        let idem = witness::idempotency_key(
+            plan_id, stage, &device_name, &s(&row, "pack_hash"),
+            &s(&row, "intent_hash"), &exec_id,
+        );
+        let mapped = row["device_map"]
+            .get(device_id.to_string())
+            .or_else(|| row["device_map"].get(&device_name))
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string());
+        let mut body = json!({
+            "pack_id": row["pack_id"], "pack_version": row["pack_version"],
+            "pack_hash": row["pack_hash"], "stage": stage,
+            "correlation": format!("push_plan:{plan_id}"),
+            "intent_snapshot": row["intent"],
+            "idempotency_key": idem,
+        });
+        if stage == "post" && !s(&row, "pre_run_id").is_empty() {
+            body["pre_run_id"] = json!(s(&row, "pre_run_id"));
+        }
+        let (path, mut body) = match &mapped {
+            Some(wid) => {
+                body["device_id"] = json!(wid);
+                body["wait"] = json!(true);
+                ("/api/collection-runs".to_string(), body)
+            }
+            None => {
+                body["device"] = json!(device_name);
+                ("/api/check-runs".to_string(), body)
+            }
+        };
+        let _ = &mut body;
+        let (verdict, run_doc, error) = match witness_http(&cfg, "POST", &path, Some(&body)).await {
+            Ok((status, v)) if (200..300).contains(&(status as i32)) => {
+                let overall = v["overall"].as_str().unwrap_or("UNKNOWN").to_string();
+                let run_status = v["status"].as_str().unwrap_or("").to_string();
+                if run_status != "COMPLETED" {
+                    ("UNKNOWN".to_string(), v, format!("run status {run_status}"))
+                } else {
+                    // Evaluate gate on ForgeWitness (adapter, no ack).
+                    let action = if stage == "pre" { "submit" } else { "complete" };
+                    let gate_path = format!("/api/check-runs/{}/gate", v["id"].as_str().unwrap_or(""));
+                    match witness_http(&cfg, "POST", &gate_path,
+                                       Some(&json!({"action": action, "ack": false}))).await {
+                        Ok((200, g)) => {
+                            let g_overall = g["overall"].as_str().unwrap_or("UNKNOWN");
+                            if g_overall != overall {
+                                ("UNKNOWN".to_string(), v,
+                                 format!("gate overall {g_overall} != run overall {overall}"))
+                            } else {
+                                (overall, v, String::new())
+                            }
+                        }
+                        Ok((gs, _)) => ("UNKNOWN".to_string(), v, format!("gate HTTP {gs}")),
+                        Err(e) => ("UNKNOWN".to_string(), v, e),
+                    }
+                }
+            }
+            Ok((status, v)) => (
+                "UNKNOWN".to_string(),
+                json!({}),
+                format!("forgewitness HTTP {status}: {}", v["error"].as_str().unwrap_or("")),
+            ),
+            Err(e) => ("UNKNOWN".to_string(), json!({}), e),
+        };
+        verdicts.push(verdict.clone());
+        runs.push(json!({
+            "device_id": device_id, "device_name": device_name,
+            "run_id": run_doc["id"], "verdict": verdict,
+            "idempotent_replay": run_doc["idempotent_replay"],
+            "evidence_ref": if run_doc["id"].is_string() {
+                witness::evidence_ref(&base_url, &run_doc)
+            } else { json!(null) },
+            "error": error,
+        }));
+    }
+    let aggregate = witness::aggregate_verdict(&verdicts);
+    // Merge with stored runs for other devices (poll is per-target).
+    let conn = st.db.0.lock().unwrap();
+    let cur = witness_row(&conn, plan_id).unwrap_or(json!({}));
+    let mut merged: Vec<Value> = cur[format!("{stage}_runs")]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| !runs.iter().any(|n| n["device_id"] == r["device_id"]))
+        .collect();
+    merged.extend(runs.iter().cloned());
+    let all_verdicts: Vec<String> = merged
+        .iter()
+        .map(|r| r["verdict"].as_str().unwrap_or("UNKNOWN").to_string())
+        .collect();
+    let aggregate_all = if only_device.is_some() {
+        witness::aggregate_verdict(&all_verdicts)
+    } else {
+        aggregate.clone()
+    };
+    let first_run = merged
+        .first()
+        .and_then(|r| r["run_id"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let first_ref = merged
+        .first()
+        .map(|r| r["evidence_ref"].clone())
+        .unwrap_or_else(|| json!({}));
+    let now = db::now();
+    let _ = conn.execute(
+        &format!(
+            "UPDATE push_plan_witness SET {stage}_run_id=?1, {stage}_runs_json=?2,
+               {stage}_verdict=?3, {stage}_checked_at=?4, {stage}_evidence_ref_json=?5,
+               updated=?4 WHERE plan_id=?6"
+        ),
+        rusqlite::params![
+            first_run, Value::Array(merged).to_string(), aggregate_all, now,
+            first_ref.to_string(), plan_id
+        ],
+    );
+    push_event(
+        &conn, plan_id, only_device, &format!("witness_{stage}_check"), actor,
+        &json!({"verdict": aggregate_all, "runs": runs.iter().map(|r| json!({
+                    "device_name": r["device_name"], "run_id": r["run_id"],
+                    "verdict": r["verdict"], "error": r["error"]})).collect::<Vec<_>>(),
+                "evidence_ref_only": true}),
+    );
+    Ok((aggregate_all, runs))
+}
+
+async fn witness_check_ep(
+    st: AppState,
+    a: Actor,
+    id: i64,
+    stage: &'static str,
+    body: Value,
+) -> Response {
+    if !["admin", "operator", "approver"].contains(&a.role.as_str()) {
+        return err(StatusCode::FORBIDDEN, "witness check requires operator/approver/admin");
+    }
+    let (plan, row) = {
+        let conn = st.db.0.lock().unwrap();
+        let Some(plan) = push_plan_row(&conn, id) else {
+            return err(StatusCode::NOT_FOUND, "push plan not found");
+        };
+        (plan, witness_row(&conn, id))
+    };
+    if !witness_attached(&row) {
+        return err(StatusCode::CONFLICT, "no ForgeWitness pack attached (built-in-gates-only)");
+    }
+    let state = s(&plan, "state");
+    let ok_states: &[&str] = if stage == "pre" {
+        &["draft", "simulation", "awaiting_approval", "approved"]
+    } else {
+        &["approved", "submitted", "executing", "verifying", "verification_required"]
+    };
+    if !ok_states.contains(&state.as_str()) {
+        return err(
+            StatusCode::CONFLICT,
+            &format!("{stage}-check not allowed in plan state {state}"),
+        );
+    }
+    let want_ack = body["ack_warnings"].as_bool().unwrap_or(false);
+    if want_ack {
+        // Pre-validate ack authority (verdict checked after the run).
+        let sod = {
+            let conn = st.db.0.lock().unwrap();
+            setting_i64(&conn, "push_sod_required", 1) == 1
+        };
+        if let Err(e) = witness::ack_decision(
+            &a.username, &a.role, &s(&plan, "created_by"), sod,
+            "PASS_WITH_WARNINGS", body["ack_reason"].as_str().unwrap_or(""),
+        ) {
+            return err(StatusCode::FORBIDDEN, &e);
+        }
+    }
+    let (verdict, _runs) = match witness_run_stage(&st, id, stage, &a.username, None).await {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    if want_ack && verdict == "PASS_WITH_WARNINGS" {
+        if let Err(e) = record_witness_ack(&st, id, stage, &a, body["ack_reason"].as_str().unwrap_or("")) {
+            return e;
+        }
+    }
+    let conn = st.db.0.lock().unwrap();
+    let row = witness_row(&conn, id).unwrap_or(json!({}));
+    let ack = witness_ack_for(&row, stage);
+    let mut detail = push_plan_detail(&conn, id).unwrap_or(json!({}));
+    detail["witness_check"] = json!({
+        "stage": stage, "verdict": verdict, "ack": ack,
+        "gate_allowed": witness::gate_allows(&verdict, ack),
+        "requires_ack": verdict == "PASS_WITH_WARNINGS" && !ack,
+        "rollback_offered": stage == "post" && !witness::gate_allows(&verdict, ack),
+        "auto_rollback": false,
+    });
+    Json(detail).into_response()
+}
+
+fn record_witness_ack(
+    st: &AppState,
+    plan_id: i64,
+    stage: &str,
+    a: &Actor,
+    reason: &str,
+) -> Result<(), Response> {
+    let conn = st.db.0.lock().unwrap();
+    let plan = push_plan_row(&conn, plan_id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "push plan not found"))?;
+    let row = witness_row(&conn, plan_id)
+        .ok_or_else(|| err(StatusCode::CONFLICT, "no ForgeWitness pack attached"))?;
+    let verdict = s(&row, &format!("{stage}_verdict"));
+    let sod = setting_i64(&conn, "push_sod_required", 1) == 1;
+    witness::ack_decision(&a.username, &a.role, &s(&plan, "created_by"), sod, &verdict, reason)
+        .map_err(|e| err(StatusCode::FORBIDDEN, &e))?;
+    let mut ack = row["warning_ack"].clone();
+    if !ack.is_object() {
+        ack = json!({});
+    }
+    ack[stage] = json!({"actor": a.username, "role": a.role, "reason": reason,
+                        "verdict": verdict, "at": db::now()});
+    let _ = conn.execute(
+        "UPDATE push_plan_witness SET warning_ack_json=?1, updated=?2 WHERE plan_id=?3",
+        rusqlite::params![ack.to_string(), db::now(), plan_id],
+    );
+    push_event(&conn, plan_id, None, &format!("witness_{stage}_warning_ack"), &a.username,
+        &json!({"reason": reason, "verdict": verdict}));
+    Ok(())
+}
+
+async fn witness_ack_ep(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+    Json(body): Json<Value>,
+) -> Response {
+    let stage = body["stage"].as_str().unwrap_or("");
+    if !["pre", "post"].contains(&stage) {
+        return err(StatusCode::BAD_REQUEST, "stage pre|post required");
+    }
+    match record_witness_ack(&st, id, stage, &a, body["ack_reason"].as_str().unwrap_or("")) {
+        Ok(()) => {
+            let conn = st.db.0.lock().unwrap();
+            Json(push_plan_detail(&conn, id).unwrap_or(json!({}))).into_response()
+        }
+        Err(e) => e,
+    }
+}
+
+async fn witness_detach(
+    State(st): State<AppState>,
+    Extension(a): Extension<Actor>,
+    AxPath(id): AxPath<i64>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(e) = witness::detach_decision(
+        &a.role,
+        body["reason"].as_str().unwrap_or(""),
+        body["acknowledge_built_in_gates_only"].as_bool().unwrap_or(false),
+    ) {
+        return err(StatusCode::FORBIDDEN, &e);
+    }
+    let conn = st.db.0.lock().unwrap();
+    let Some(plan) = push_plan_row(&conn, id) else {
+        return err(StatusCode::NOT_FOUND, "push plan not found");
+    };
+    let row = witness_row(&conn, id);
+    if !witness_attached(&row) {
+        return err(StatusCode::CONFLICT, "no ForgeWitness pack attached");
+    }
+    let state = s(&plan, "state");
+    if !["draft", "simulation", "awaiting_approval", "approved", "verification_required"]
+        .contains(&state.as_str())
+    {
+        return err(
+            StatusCode::CONFLICT,
+            &format!("cannot detach in plan state {state}"),
+        );
+    }
+    let now = db::now();
+    let _ = conn.execute(
+        "UPDATE push_plan_witness SET state='detached', gate_label=?1,
+           detached_by=?2, detached_at=?3, detach_reason=?4, updated=?3
+         WHERE plan_id=?5",
+        rusqlite::params![
+            witness::GATE_LABEL_BUILTIN, a.username, now,
+            body["reason"].as_str().unwrap_or(""), id
+        ],
+    );
+    let was_approved = state == "approved";
+    if was_approved {
+        // Escape requires re-approval under SoD, labelled built-in-only.
+        let _ = conn.execute(
+            "UPDATE push_plans SET approved_by='', approval_id='', approved_at=NULL,
+               simulated_ack=0, updated=?1 WHERE id=?2",
+            rusqlite::params![now, id],
+        );
+        let _ = conn.execute(
+            "UPDATE push_plan_targets SET state='pending', updated=?1
+             WHERE plan_id=?2 AND state='approved'",
+            rusqlite::params![now, id],
+        );
+    }
+    push_event(
+        &conn, id, None, "witness_detached", &a.username,
+        &json!({"reason": body["reason"], "gate_label": witness::GATE_LABEL_BUILTIN,
+                "reapproval_required": was_approved,
+                "note": "explicit escape: built-in gates only from here"}),
+    );
+    if was_approved {
+        if let Err(e) = transition_plan(&conn, id, "awaiting_approval", &a.username,
+            &json!({"reason": "witness detach escape; re-approval required",
+                    "gate_label": witness::GATE_LABEL_BUILTIN}))
+        {
+            return e;
+        }
+    }
+    let mut detail = push_plan_detail(&conn, id).unwrap_or(json!({}));
+    detail["detach"] = json!({"gate_label": witness::GATE_LABEL_BUILTIN,
+                              "reapproval_required": was_approved});
+    Json(detail).into_response()
+}
+
+/// Submit gate: attached pack requires a fresh PASS (or PWW with
+/// recorded ack) pre-check, re-verified live against ForgeWitness.
+/// Down/timeout/stale/mismatch = UNKNOWN, submit refused, plan
+/// stays approved. No attachment = built-in gates only.
+async fn witness_submit_gate(
+    st: &AppState,
+    plan_id: i64,
+    actor: &str,
+) -> Result<Value, Response> {
+    let (row, cfg) = {
+        let conn = st.db.0.lock().unwrap();
+        (witness_row(&conn, plan_id), witness_config(&conn))
+    };
+    if !witness_attached(&row) {
+        return Ok(json!({"gate_label": witness::GATE_LABEL_BUILTIN, "allowed": true}));
+    }
+    let row = row.unwrap();
+    let verdict = s(&row, "pre_verdict");
+    let ack = witness_ack_for(&row, "pre");
+    let checked = row["pre_checked_at"].as_i64().unwrap_or(0);
+    let ttl = row["freshness_ttl_secs"].as_i64().unwrap_or(3600);
+    let block = |st: &AppState, kind: &str, msg: String, verdict: &str| -> Response {
+        let conn = st.db.0.lock().unwrap();
+        push_event(&conn, plan_id, None, "witness_pre_gate_blocked", actor,
+            &json!({"kind": kind, "verdict": verdict, "error": msg}));
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"error": msg, "kind": kind, "verdict": verdict,
+                        "gate_allowed": false, "state": "approved-not-submitted",
+                        "gate_label": witness::GATE_LABEL_ATTACHED,
+                        "note": "no silent fallback to built-in-only verification; detach + re-approval is the explicit escape"})),
+        )
+            .into_response()
+    };
+    if verdict.is_empty() || s(&row, "pre_run_id").is_empty() {
+        return Err(block(st, "witness_pre_check_missing",
+            "ForgeWitness pre-check required before submit".into(), "UNKNOWN"));
+    }
+    if !witness::is_fresh(checked, ttl, db::now()) {
+        return Err(block(st, "witness_pre_check_stale",
+            format!("ForgeWitness pre-check stale (checked_at {checked}, ttl {ttl}s); re-run pre-check"),
+            "UNKNOWN"));
+    }
+    if !witness::gate_allows(&verdict, ack) {
+        return Err(block(st, "witness_gate_closed",
+            format!("ForgeWitness pre-check {verdict}: submit refused{}", 
+                    if verdict == "PASS_WITH_WARNINGS" { " (audited ack required)" } else { "" }),
+            &verdict));
+    }
+    // Live re-verify each pre run gate; adapter down blocks submit.
+    if !cfg["configured"].as_bool().unwrap_or(false) {
+        return Err(block(st, "witness_unavailable",
+            "ForgeWitness unconfigured at submit: UNKNOWN, gate closed".into(), "UNKNOWN"));
+    }
+    let runs = row["pre_runs"].as_array().cloned().unwrap_or_default();
+    for r in &runs {
+        let run_id = r["run_id"].as_str().unwrap_or("");
+        if run_id.is_empty() {
+            return Err(block(st, "witness_gate_closed",
+                "pre-check run missing for a target: UNKNOWN".into(), "UNKNOWN"));
+        }
+        match witness_http(&cfg, "POST", &format!("/api/check-runs/{run_id}/gate"),
+                           Some(&json!({"action": "submit", "ack": false}))).await {
+            Ok((200, g)) => {
+                let g_overall = g["overall"].as_str().unwrap_or("UNKNOWN");
+                if g_overall != r["verdict"].as_str().unwrap_or("") {
+                    return Err(block(st, "witness_gate_closed",
+                        format!("ForgeWitness gate verdict changed ({g_overall}): UNKNOWN, submit refused"),
+                        "UNKNOWN"));
+                }
+            }
+            Ok((status, _)) => {
+                return Err(block(st, "witness_unavailable",
+                    format!("ForgeWitness gate HTTP {status} at submit: UNKNOWN, gate closed"),
+                    "UNKNOWN"))
+            }
+            Err(e) => {
+                return Err(block(st, "witness_unavailable",
+                    format!("{e}: UNKNOWN, gate closed"), "UNKNOWN"))
+            }
+        }
+    }
+    let conn = st.db.0.lock().unwrap();
+    push_event(&conn, plan_id, None, "witness_pre_gate_open", actor,
+        &json!({"verdict": verdict, "ack": ack, "pre_run_id": row["pre_run_id"]}));
+    Ok(json!({"gate_label": witness::GATE_LABEL_ATTACHED, "allowed": true,
+              "verdict": verdict, "ack": ack}))
 }
 
 struct PlanTargetInput {
@@ -3852,6 +4660,7 @@ async fn get_push_plan(State(st): State<AppState>, AxPath(id): AxPath<i64>) -> R
     match push_plan_detail(&conn, id) {
         Some(mut p) => {
             p["runforge"] = runforge_config(&conn);
+            p["forgewitness"] = witness_config(&conn);
             Json(p).into_response()
         }
         None => err(StatusCode::NOT_FOUND, "push plan not found"),
@@ -4002,6 +4811,68 @@ async fn approve_push_plan(
     AxPath(id): AxPath<i64>,
     Json(body): Json<Value>,
 ) -> Response {
+    // ForgeWitness pin: if a pack is attached, re-verify it live and
+    // bind pack id/version/hash + intent snapshot/hash + pre_run_id
+    // + freshness into the approval manifests. Adapter down blocks
+    // approval (UNKNOWN, no silent fallback). No pack = built-in-only.
+    let witness_pin = {
+        let (row, cfg, plan_state) = {
+            let conn = st.db.0.lock().unwrap();
+            let plan = push_plan_row(&conn, id);
+            (
+                witness_row(&conn, id),
+                witness_config(&conn),
+                plan.as_ref().map(|p| s(p, "state")).unwrap_or_default(),
+            )
+        };
+        if witness_attached(&row) && plan_state == "awaiting_approval" {
+            let row = row.unwrap();
+            if !cfg["configured"].as_bool().unwrap_or(false) {
+                return witness_unavailable(
+                    "witness_unconfigured",
+                    "ForgeWitness pack attached but adapter unconfigured: approval blocked (UNKNOWN)",
+                );
+            }
+            match witness_http(&cfg, "GET",
+                               &format!("/api/packs/{}", s(&row, "pack_id")), None).await {
+                Ok((200, pack)) => {
+                    if s(&pack, "hash") != s(&row, "pack_hash")
+                        || pack["version"].as_i64() != row["pack_version"].as_i64()
+                    {
+                        return err(
+                            StatusCode::CONFLICT,
+                            "ForgeWitness pack changed since attach; re-attach before approval",
+                        );
+                    }
+                }
+                Ok((status, _)) => {
+                    return witness_unavailable(
+                        "witness_unavailable",
+                        &format!("ForgeWitness pack lookup HTTP {status}: approval blocked (UNKNOWN)"),
+                    )
+                }
+                Err(e) => {
+                    return witness_unavailable(
+                        "witness_unavailable",
+                        &format!("{e}: approval blocked (UNKNOWN)"),
+                    )
+                }
+            }
+            json!({
+                "attached": true, "gate_label": witness::GATE_LABEL_ATTACHED,
+                "contract": witness::CONTRACT,
+                "pack_id": row["pack_id"], "pack_version": row["pack_version"],
+                "pack_hash": row["pack_hash"],
+                "intent_snapshot": row["intent"], "intent_hash": row["intent_hash"],
+                "pre_run_id": row["pre_run_id"], "pre_verdict": row["pre_verdict"],
+                "freshness_ttl_secs": row["freshness_ttl_secs"],
+            })
+        } else if witness_attached(&row) {
+            json!({"attached": true, "gate_label": witness::GATE_LABEL_ATTACHED})
+        } else {
+            json!({"attached": false, "gate_label": witness::GATE_LABEL_BUILTIN})
+        }
+    };
     let conn = st.db.0.lock().unwrap();
     sweep_expired_artifacts(&conn, &a.username);
     let Some(plan) = push_plan_row(&conn, id) else {
@@ -4043,6 +4914,7 @@ async fn approve_push_plan(
         m["approval_id"] = json!(approval_id);
         m["approved_by"] = json!(a.username);
         m["execution"]["simulated_capability_acknowledged"] = json!(true);
+        m["witness"] = witness_pin.clone();
         let mh = push::manifest_hash(&m);
         m["manifest_hash"] = json!(mh);
         hashes.push(mh.clone());
@@ -4185,6 +5057,25 @@ async fn submit_wave(
     };
     if targets.is_empty() {
         return Ok(json!({"wave": wave, "submitted": 0, "note": "no pending targets in wave"}));
+    }
+    {
+        // Next-wave submits keep the pre gate: attached pack verdict
+        // must still allow (freshness/live re-verify at first submit).
+        let conn = st.db.0.lock().unwrap();
+        let row = witness_row(&conn, plan_id);
+        if witness_attached(&row) {
+            let row = row.unwrap();
+            let verdict = s(&row, "pre_verdict");
+            if !witness::gate_allows(&verdict, witness_ack_for(&row, "pre")) {
+                push_event(&conn, plan_id, None, "witness_pre_gate_blocked", actor,
+                    &json!({"wave": wave, "verdict": verdict}));
+                return Err((StatusCode::CONFLICT, Json(json!({
+                    "error": format!("ForgeWitness pre-check {verdict}: wave submit refused"),
+                    "kind": "witness_gate_closed", "verdict": verdict,
+                    "gate_allowed": false,
+                }))).into_response());
+            }
+        }
     }
     let mut submitted = vec![];
     for t in &targets {
@@ -4353,6 +5244,9 @@ async fn submit_push_plan(
             .min()
             .unwrap_or(1)
     };
+    if let Err(e) = witness_submit_gate(&st, id, &a.username).await {
+        return e;
+    }
     match submit_wave(&st, id, wave, &a.username).await {
         Ok(v) => {
             let conn = st.db.0.lock().unwrap();
@@ -4472,12 +5366,49 @@ async fn poll_push_plan(
                                 &json!({"runforge_execution_id": run_id,
                                         "note": "execution ack != verified; post-check collection next"}));
                         }
-                        let (ok, why) = post_check_target(&st, &plan_snapshot, t, &a.username).await;
+                        let (builtin_ok, why) = post_check_target(&st, &plan_snapshot, t, &a.username).await;
+                        // ForgeWitness post gate: built-in verified is
+                        // necessary but, with a pack attached, not
+                        // sufficient — complete only on PASS / PWW+ack.
+                        let (ok, why, post_state) = if builtin_ok {
+                            let attached = {
+                                let conn = st.db.0.lock().unwrap();
+                                witness_attached(&witness_row(&conn, id))
+                            };
+                            if attached {
+                                match witness_run_stage(&st, id, "post", &a.username, Some(device_id)).await {
+                                    Ok((verdict, _)) => {
+                                        let ack = {
+                                            let conn = st.db.0.lock().unwrap();
+                                            witness_row(&conn, id)
+                                                .map(|r| witness_ack_for(&r, "post"))
+                                                .unwrap_or(false)
+                                        };
+                                        if witness::gate_allows(&verdict, ack) {
+                                            (true, format!("built-in verified; forgewitness post {verdict}"),
+                                             "verified")
+                                        } else {
+                                            (false,
+                                             format!("built-in verified but ForgeWitness post-check {verdict}: gate closed; rollback offered, never auto{}",
+                                                     if verdict == "PASS_WITH_WARNINGS" { " (audited ack required)" } else { "" }),
+                                             "witness_blocked_builtin_verified")
+                                        }
+                                    }
+                                    Err(_) => (false,
+                                        "ForgeWitness post-check unavailable: UNKNOWN, gate closed".into(),
+                                        "witness_blocked_builtin_verified"),
+                                }
+                            } else {
+                                (true, why, "verified")
+                            }
+                        } else {
+                            (false, why, "failed")
+                        };
                         let conn = st.db.0.lock().unwrap();
                         let new_state = if ok { "completed" } else { "verification_required" };
                         let _ = conn.execute(
                             "UPDATE push_plan_targets SET state=?1, post_check_state=?2, error=?3, updated=?4 WHERE id=?5",
-                            rusqlite::params![new_state, if ok { "verified" } else { "failed" },
+                            rusqlite::params![new_state, post_state,
                                 if ok { String::new() } else { why.clone() }, db::now(),
                                 t["id"].as_i64().unwrap_or(0)]);
                         let _ = conn.execute(
@@ -4512,6 +5443,62 @@ async fn poll_push_plan(
             Ok((status, resp)) => notes.push(json!({"device_id": device_id,
                 "error": format!("runforge poll HTTP {status}: {}", resp["error"].as_str().unwrap_or(""))})),
             Err(e) => notes.push(json!({"device_id": device_id, "error": e})),
+        }
+    }
+    // 1b) detach escape: witness-blocked targets whose built-in
+    // post-check verified complete under built-in-gates-only after
+    // an explicit audited detach (labelled in events/detail).
+    {
+        let conn = st.db.0.lock().unwrap();
+        let row = witness_row(&conn, id);
+        let detached = row.as_ref().map(|r| s(r, "state") == "detached").unwrap_or(false);
+        // Ack path: post PWW + audited ack recorded after the poll
+        // that blocked completion; re-poll completes (post run is
+        // idempotent, no duplicate device hit).
+        if witness_attached(&row) {
+            let r = row.clone().unwrap();
+            let verdict = s(&r, "post_verdict");
+            if witness::gate_allows(&verdict, witness_ack_for(&r, "post")) {
+                for t in push_targets(&conn, id) {
+                    if s(&t, "state") == "verification_required"
+                        && s(&t, "post_check_state") == "witness_blocked_builtin_verified"
+                    {
+                        let _ = conn.execute(
+                            "UPDATE push_plan_targets SET state='completed',
+                               post_check_state='verified', error='', updated=?1
+                             WHERE id=?2",
+                            rusqlite::params![db::now(), t["id"].as_i64().unwrap_or(0)],
+                        );
+                        push_event(&conn, id, t["device_id"].as_i64(),
+                            "completed_witness_ack", &a.username,
+                            &json!({"verdict": verdict,
+                                    "note": "post PASS_WITH_WARNINGS acked; built-in had verified"}));
+                        notes.push(json!({"device_id": t["device_id"],
+                                          "state": "completed", "verdict": verdict}));
+                    }
+                }
+            }
+        }
+        if detached {
+            for t in push_targets(&conn, id) {
+                if s(&t, "state") == "verification_required"
+                    && s(&t, "post_check_state") == "witness_blocked_builtin_verified"
+                {
+                    let _ = conn.execute(
+                        "UPDATE push_plan_targets SET state='completed',
+                           post_check_state='verified_built_in_gates_only', error='', updated=?1
+                         WHERE id=?2",
+                        rusqlite::params![db::now(), t["id"].as_i64().unwrap_or(0)],
+                    );
+                    push_event(&conn, id, t["device_id"].as_i64(),
+                        "completed_built_in_gates_only", &a.username,
+                        &json!({"gate_label": witness::GATE_LABEL_BUILTIN,
+                                "note": "completed after explicit witness detach; built-in post-check had verified"}));
+                    notes.push(json!({"device_id": t["device_id"],
+                                      "state": "completed",
+                                      "gate_label": witness::GATE_LABEL_BUILTIN}));
+                }
+            }
         }
     }
     // 2) wave gating + abort + plan state rollup
@@ -6052,6 +7039,7 @@ async fn get_settings_ep(State(st): State<AppState>) -> Response {
         "retention_keep_n": setting_i64(&conn, "retention_keep_n", 20),
         "retention_keep_days": setting_i64(&conn, "retention_keep_days", 90),
         "runforge": runforge_config(&conn),
+        "forgewitness": witness_config(&conn),
         "push": {
             "sod_required": setting_i64(&conn, "push_sod_required", 1) == 1,
             "artifact_ttl_secs": setting_i64(&conn, "push_artifact_ttl_secs", 86400),
@@ -6143,10 +7131,34 @@ async fn put_settings_ep(
             db::set_setting(&conn, key, v);
         }
     }
+    for key in ["forgewitness_base_url", "forgewitness_token_ref"] {
+        if let Some(v) = body[key].as_str() {
+            if key == "forgewitness_token_ref" && !v.is_empty() {
+                if let Err(e) = witness::validate_token_ref(v) {
+                    return err(StatusCode::BAD_REQUEST, &e);
+                }
+            }
+            if key == "forgewitness_base_url" {
+                if let Err(e) = witness::validate_base_url(v) {
+                    return err(StatusCode::BAD_REQUEST, &e);
+                }
+            }
+            db::set_setting(&conn, key, v);
+        }
+    }
+    if let Some(v) = body["forgewitness_timeout_secs"].as_i64() {
+        if !(1..=60).contains(&v) {
+            return err(StatusCode::BAD_REQUEST, "forgewitness_timeout_secs must be 1..=60");
+        }
+        db::set_setting(&conn, "forgewitness_timeout_secs", &v.to_string());
+    }
     // audit without echoing token_ref value beyond its kind
     let mut audit_body = body.clone();
     if audit_body.get("runforge_token_ref").is_some() {
         audit_body["runforge_token_ref"] = json!("<ref set>");
+    }
+    if audit_body.get("forgewitness_token_ref").is_some() {
+        audit_body["forgewitness_token_ref"] = json!("<env ref set>");
     }
     db::audit(&conn, &a.username, "settings.put", "settings", &audit_body);
     Json(json!({"ok": true,
@@ -6217,7 +7229,7 @@ async fn health(State(st): State<AppState>) -> Response {
     );
     Json(
         json!({"status": "ok", "service": "forgectm", "version": env!("CARGO_PKG_VERSION"),
-        "milestone": "M5", "mode": if st.ui_enabled { "gui+api" } else { "api-only" },
+        "milestone": "M5+forgewitness-adapter", "mode": if st.ui_enabled { "gui+api" } else { "api-only" },
         "gui": st.ui_enabled, "db": "sqlite-wal",
         "templates": count("SELECT COUNT(*) FROM templates"),
         "devices": count("SELECT COUNT(*) FROM devices"),
@@ -6236,6 +7248,8 @@ async fn health(State(st): State<AppState>) -> Response {
         "pending_approvals": count("SELECT COUNT(*) FROM push_plans WHERE state='awaiting_approval'"),
         "active_executions": count("SELECT COUNT(*) FROM push_plan_targets WHERE state IN ('submitted','executing','verifying')"),
         "runforge_configured": runforge_config(&conn)["configured"],
+        "forgewitness_configured": witness_config(&conn)["configured"],
+        "forgewitness_contract": witness::CONTRACT,
         "ztp_enabled": ztp_config(&st, &conn)["enabled"],
         "ztp_pending_claims": count("SELECT COUNT(*) FROM ztp_enrollments WHERE state='claimed_pending_confirm'"),
         "ztp_enrolled": count("SELECT COUNT(*) FROM ztp_enrollments WHERE state='enrolled'"),
@@ -6514,6 +7528,18 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "/api/push-plans/{id}/rollback",
         "Create hash-pinned rollback plan (secret-transfer ack)",
     ),
+    ("GET", "/api/push-plans/{id}/witness",
+     "ForgeWitness attachment: pack pin, verdicts, evidence refs (no raw)"),
+    ("POST", "/api/push-plans/{id}/witness/attach",
+     "Attach ForgeWitness pack (id/version/hash + intent snapshot pinned; change after approval invalidates)"),
+    ("POST", "/api/push-plans/{id}/witness/pre-check",
+     "Run ForgeWitness pre-check (gates submit; UNKNOWN/down blocks)"),
+    ("POST", "/api/push-plans/{id}/witness/post-check",
+     "Run ForgeWitness post-check (gates complete; rollback offered, never auto)"),
+    ("POST", "/api/push-plans/{id}/witness/ack",
+     "Audited PASS_WITH_WARNINGS ack (approver/admin, SoD, reason required)"),
+    ("POST", "/api/push-plans/{id}/witness/detach",
+     "Explicit detach escape + re-approval, labelled built-in-gates-only"),
     (
         "GET",
         "/api/executions",
@@ -6596,7 +7622,7 @@ fn openapi() -> Value {
     }
     json!({"openapi": "3.0.3",
         "info": {"title": "ForgeCTM API", "version": env!("CARGO_PKG_VERSION"),
-                 "description": "M5 templates+render+read-only collection+encrypted backup+drift+compliance+advisory remediation+push plans via RunForge (never direct push)+Day-0 ZTP (default-off, device routes /ztp/v1/* token/receipt auth only). Operator auth on every /api route except login. GUI is only an API client; same API in serve and serve --no-ui."},
+                 "description": "M5+ForgeWitness adapter (mock/fixture-tested): templates+render+read-only collection+encrypted backup+drift+compliance+advisory remediation+push plans via RunForge (never direct push)+Day-0 ZTP+ForgeWitness pack attach/pre/post gates (forgecheck/1, UNKNOWN blocks, evidence by reference). Operator auth on every /api route except login. GUI is only an API client; same API in serve and serve --no-ui."},
         "paths": paths,
         "components": {"securitySchemes": {"bearerAuth":
             {"type": "http", "scheme": "bearer", "description": "Session token from /api/auth/login or API token"}}}})
@@ -6720,6 +7746,22 @@ fn router(state: AppState) -> Router {
         .route("/api/push-plans/:id/submit", post(submit_push_plan))
         .route("/api/push-plans/:id/poll", post(poll_push_plan))
         .route("/api/push-plans/:id/rollback", post(rollback_push_plan))
+        .route("/api/push-plans/:id/witness", get(witness_get))
+        .route("/api/push-plans/:id/witness/attach", post(witness_attach))
+        .route(
+            "/api/push-plans/:id/witness/pre-check",
+            post(|st: State<AppState>, a: Extension<Actor>, p: AxPath<i64>, b: Json<Value>| async move {
+                witness_check_ep(st.0, a.0, p.0, "pre", b.0).await
+            }),
+        )
+        .route(
+            "/api/push-plans/:id/witness/post-check",
+            post(|st: State<AppState>, a: Extension<Actor>, p: AxPath<i64>, b: Json<Value>| async move {
+                witness_check_ep(st.0, a.0, p.0, "post", b.0).await
+            }),
+        )
+        .route("/api/push-plans/:id/witness/ack", post(witness_ack_ep))
+        .route("/api/push-plans/:id/witness/detach", post(witness_detach))
         .route("/api/executions", get(list_executions))
         .route("/api/audit", get(list_audit))
         .route("/api/ztp/status", get(ztp_status_ep))

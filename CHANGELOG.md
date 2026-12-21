@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.0 — ForgeWitness adapter (2026-12-21)
+
+- Thin optional adapter: attach ForgeWitness check pack to a push
+  plan (pack id/version/hash + intent snapshot/hash pinned and
+  verified live; approval binds pin + pre_run_id + freshness into
+  manifests; pack/intent change after approval invalidates plan).
+- Pre-check gates submit, post-check gates complete (E1 PASS or
+  PASS_WITH_WARNINGS with audited approver/admin ack + SoD;
+  FAIL/UNKNOWN/stale/adapter-down/timeout blocks, no silent
+  fallback). Idempotent pre/post submission (retry replays, no
+  duplicate device hit). Evidence by reference only, raw evidence
+  never cached. Service token by env reference only, never
+  stored/logged. Explicit detach + re-approval escape labelled
+  built-in-gates-only; built-in gates intact; no
+  auto-rollback/ticket/apply. GUI panel + Settings; 100 API routes.
+- Mock/fixture-tested only: scripts/fake_forgewitness.py +
+  scripts/e2e_witness_adapter.py (42 checks) + witness unit/
+  contract tests. Not tested against real ForgeWitness/device.
+  Docs: docs/FORGEWITNESS-ADAPTER.md.
+
 ## 0.5.0 — M5: Day-0 ZTP (2026-12-19)
 
 - ZTP endpoint default-OFF (Settings or FORGECTM_ZTP_ENABLED),

@@ -256,7 +256,7 @@ async backups(){$('subtitle').textContent='AES-256-GCM encrypted, content-addres
  <td><button class="btn2" onclick="viewBackup(${b.id})">View redacted</button> <button class="btn2" onclick="diffBackup(${b.id})">Diff vs prev</button> <button class="btn2" onclick="verifyBackup(${b.id})">Verify restore</button></td></tr>`).join('')||'<tr><td colspan=7 class="muted">No backups yet — enable collection on a device and collect.</td></tr>'}</table>
  <div id="backupOut"></div></div>`},
 async settings(){$('subtitle').textContent='Auth, tokens, collection/backup, RunForge push settings.';
- const me=await api('/api/auth/me');const tk=await api('/api/tokens');const cfg=await api('/api/settings');const rf=cfg.runforge||{};const push=cfg.push||{};const z=cfg.ztp||{};
+ const me=await api('/api/auth/me');const tk=await api('/api/tokens');const cfg=await api('/api/settings');const rf=cfg.runforge||{};const push=cfg.push||{};const z=cfg.ztp||{};const fw=cfg.forgewitness||{};
  $('p-settings').innerHTML=`<div class="panel"><h2>Signed in</h2><p><b>${esc(me.username)}</b> · role ${esc(me.role)} · via ${esc(me.via)}</p>
  <p class="muted">Modes: <code>forgectm serve</code> GUI+API · <code>forgectm serve --no-ui</code> API only (UI 404). Loopback bind by default; auth on every API route.</p></div>
  <div class="panel"><h2>Collection &amp; backup</h2>
@@ -278,6 +278,14 @@ async settings(){$('subtitle').textContent='Auth, tokens, collection/backup, Run
  <label>Artifact TTL (secs)</label><input id="pushTtl" type="number" value="${esc(push.artifact_ttl_secs??'')}">
  <label><input type="checkbox" id="pushSod" ${push.sod_required?'checked':''} style="width:auto"> Separation of duties required for push approval (server-enforced)</label></div></div>
  <button class="btn" onclick="saveRunForge()">Save RunForge settings (admin)</button> <span id="rfMsg" class="muted"></span></div>
+ <div class="panel"><h2>ForgeWitness adapter (optional, mock/fixture-tested)</h2>
+ <p>ForgeWitness: ${fw.configured?'<span class="badge b-ok">CONFIGURED</span>':'<span class="badge b-warn">NOT CONFIGURED</span> <span class="muted">plans without a pack use built-in gates only, labelled as such</span>'}</p>
+ <p class="muted">Attach a check pack to a push plan: pre-check gates submit, post-check gates complete. UNKNOWN / adapter down blocks — no silent fallback. Evidence by reference only. Service token by <b>env reference only</b> (e.g. <code>env:FORGEWITNESS_TOKEN</code>), never the token value.</p>
+ <div class="grid2"><div>
+ <label>ForgeWitness base URL</label><input id="fwBase" value="${esc(fw.base_url||'')}" placeholder="http://127.0.0.1:8791"></div><div>
+ <label>Token env ref (never the token value)</label><input id="fwTokenRef" value="${esc(fw.token_ref||'')}" placeholder="env:FORGEWITNESS_TOKEN">
+ <label>Timeout (secs, 1–60)</label><input id="fwTimeout" type="number" value="${esc(fw.timeout_secs??10)}"></div></div>
+ <button class="btn" onclick="saveWitness()">Save ForgeWitness settings (admin)</button> <span id="fwMsg" class="muted"></span></div>
  <div class="grid2"><div class="panel"><h2>Change password</h2>
  <label>Current</label><input id="pwOld" type="password"><label>New (≥8)</label><input id="pwNew" type="password">
  <button class="btn" onclick="changePw()">Change</button> <span id="pwMsg" class="muted"></span></div>
@@ -547,6 +555,7 @@ function renderPushPlan(p){const targets=p.targets||[],events=p.events||[],rf=p.
  ${show('approve')?`<label><input type="checkbox" id="ppAckSim" style="width:auto"> I acknowledge the simulated capability (simulated_fixture_tested ≠ device-verified) for this plan</label><br>`:''}
  ${show('rollback')?`<label><input type="checkbox" id="ppAckRb" style="width:auto"> I acknowledge rollback transfers secret material to RunForge for the restore</label><br>`:''}
  ${simText?`<h3>Simulation diff</h3><pre>${esc(simText)}</pre>`:''}
+ ${witnessPanel(p)}
  <h3>Targets</h3><table><tr><th>Device</th><th>Wave</th><th>State</th><th>Artifact hash</th><th>Pre-push backup</th><th>Rollback</th><th>Capability</th><th>RunForge exec</th><th>Post-check</th><th>Error</th></tr>
  ${targets.map(t=>{const man=t.manifest_summary??t.manifest;return `<tr><td><b>${esc(t.device_name||('#'+t.device_id))}</b><br><span class="muted">#${esc(t.device_id)}</span></td>
  <td>${esc(t.wave??'—')}</td><td><span class="badge ${planBadge(t.state)}">${esc(t.state||'—')}</span></td>
@@ -570,6 +579,46 @@ async function planAction(id,action){let body={};
  try{await api('/api/push-plans/'+id+'/'+action,'POST',body);strip();
   await go('pushplans');pushPlanDetail(id)}
  catch(e){if(msg)msg.innerHTML='<span class="badge b-bad">ERROR '+(e.status||'')+'</span> '+esc(e.error||JSON.stringify(e))}}
+function witnessPanel(p){const w=p.witness||{};const cfg=w.config||{};
+ const stage=(label,x)=>x?`<tr><td>${label}</td><td>${x.verdict?`<span class="badge ${x.verdict==='PASS'?'b-ok':x.verdict==='PASS_WITH_WARNINGS'?'b-warn':'b-bad'}">${esc(x.verdict)}</span>`:'<span class="badge b-unk">not run</span>'}</td>
+ <td>${esc(x.run_id||'—')}${x.checked_at?'<br><span class="muted">'+fmtTime(x.checked_at)+(x.fresh===false?' · STALE':'')+'</span>':''}</td>
+ <td>${x.evidence_ref&&x.evidence_ref.evidence_url?`<a href="${esc(x.evidence_ref.evidence_url)}" target="_blank" rel="noopener">evidence (reference)</a>`:'—'}</td>
+ <td>${x.warning_ack&&x.warning_ack.actor?'ack by '+esc(x.warning_ack.actor):(x.verdict==='PASS_WITH_WARNINGS'?'<span class="badge b-warn">ack required</span>':'—')}</td></tr>`:'';
+ return `<div class="note"><h3>ForgeWitness gate <span class="badge ${w.attached?'b-info':'b-unk'}">${esc(w.gate_label||'built-in-gates-only')}</span></h3>
+ ${w.attached?`<p class="muted">Pack <code>${esc(w.pack_id)}</code> v${esc(w.pack_version)} hash <code>${shortHash(w.pack_hash)}</code> · intent hash <code>${shortHash(w.intent_hash)}</code> · freshness ${esc(w.freshness_ttl_secs)}s · contract ${esc(w.contract||'forgecheck/1')}<br>
+ Pre-check gates submit, post-check gates complete. UNKNOWN/adapter-down blocks; PASS_WITH_WARNINGS needs audited ack (approver/admin). Evidence by reference only — raw evidence stays in ForgeWitness.</p>
+ <table><tr><th>Stage</th><th>Verdict</th><th>Run</th><th>Evidence</th><th>Warning ack</th></tr>${stage('pre',w.pre)}${stage('post',w.post)}</table>`
+ :`<p class="muted">${esc(w.note||'No pack attached: built-in gates only.')} Adapter ${cfg.configured?'<span class="badge b-ok">CONFIGURED</span>':'<span class="badge b-warn">NOT CONFIGURED</span> (Settings &amp; Auth)'}</p>`}
+ <div class="grid2"><div>
+ <label>Pack ID</label><input id="witPack" value="${esc(w.pack_id||'')}" placeholder="pack-…">
+ <label>Intent snapshot JSON</label><textarea id="witIntent" rows="2">${esc(JSON.stringify(w.intent_snapshot||{}))}</textarea></div><div>
+ <label>Ack / detach reason</label><input id="witReason" placeholder="required for ack and detach">
+ <label><input type="checkbox" id="witDetachAck" style="width:auto"> I acknowledge built-in-gates-only after detach (re-approval required if approved)</label></div></div>
+ <div class="actions">
+ <button class="btn2" onclick="witnessAction(${Number(p.id)},'attach')">Attach pack</button>
+ <button class="btn2" onclick="witnessAction(${Number(p.id)},'pre-check')">Run pre-check</button>
+ <button class="btn2" onclick="witnessAction(${Number(p.id)},'post-check')">Run post-check</button>
+ <button class="btn2" onclick="witnessAck(${Number(p.id)},'pre')">Ack pre warnings</button>
+ <button class="btn2" onclick="witnessAck(${Number(p.id)},'post')">Ack post warnings</button>
+ <button class="btn2" onclick="witnessAction(${Number(p.id)},'detach')">Detach (escape)</button>
+ <span id="witMsg" class="muted"></span></div></div>`}
+async function witnessAction(id,action){const msg=$('witMsg');let body={};
+ try{
+  if(action==='attach')body={pack_id:$('witPack').value.trim(),intent:JSON.parse($('witIntent').value||'{}')};
+  if(action==='detach'){if(!confirm('Detach ForgeWitness pack? Built-in gates only; approved plans need re-approval.'))return;
+   body={reason:$('witReason').value,acknowledge_built_in_gates_only:$('witDetachAck').checked}}
+  if(msg)msg.textContent=action+'…';
+  await api('/api/push-plans/'+id+'/witness/'+action,'POST',body);strip();
+  await go('pushplans');pushPlanDetail(id)}
+ catch(e){if(msg)msg.innerHTML='<span class="badge b-bad">ERROR '+(e.status||'')+'</span> '+esc(e.error||JSON.stringify(e))}}
+async function witnessAck(id,stage){const msg=$('witMsg');
+ try{await api('/api/push-plans/'+id+'/witness/ack','POST',{stage,ack_reason:$('witReason').value});strip();
+  await go('pushplans');pushPlanDetail(id)}
+ catch(e){if(msg)msg.innerHTML='<span class="badge b-bad">ERROR '+(e.status||'')+'</span> '+esc(e.error||JSON.stringify(e))}}
+async function saveWitness(){try{await api('/api/settings','PUT',{forgewitness_base_url:$('fwBase').value.trim(),
+  forgewitness_token_ref:$('fwTokenRef').value.trim(),forgewitness_timeout_secs:Number($('fwTimeout').value)});
+  $('fwMsg').textContent='saved ✓';strip()}
+ catch(e){$('fwMsg').textContent=e.error||'failed (admin only)'}}
 async function loadExecutions(){const q=new URLSearchParams();
  [['plan_id','exPlan'],['device_id','exDevice'],['status','exStatus'],['actor','exActor']].forEach(([k,id])=>{
   const v=$(id)&&$(id).value.trim();if(v)q.set(k,v)});

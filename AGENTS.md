@@ -52,7 +52,8 @@ POC approved as final UI direction. Milestones are owner-gated.
 9. **Tests before done.** `cargo test` (corpus parity gate +
    `tests/m2.rs` + `tests/m3.rs` + `tests/m4.rs` + `tests/m5.rs`) + `python3 scripts/e2e.py` +
    `python3 scripts/e2e_m2.py` + `python3 scripts/e2e_m3.py` +
-   `python3 scripts/e2e_m4.py` + `python3 scripts/e2e_m5.py` both
+   `python3 scripts/e2e_m4.py` + `python3 scripts/e2e_m5.py` +
+   `python3 scripts/e2e_witness_adapter.py` both
    modes before calling anything complete. Honest verified/simulated labels in README. Real-device
    claims need lab packet capture first.
 10. **Embedded files in Docker COPY set.** `include_str!` files
@@ -75,7 +76,20 @@ POC approved as final UI direction. Milestones are owner-gated.
     isolated-network acknowledgement; never call HTTP secure.
     Device routes /ztp/v1/* token/receipt auth only, separate
     from operator auth. Threat model: docs/ZTP.md.
-14. **Hooks.** `python3 scripts/hooks/check.py --staged` before
+14. **ForgeWitness adapter (0.6.0).** Optional thin adapter:
+    pack id/version/hash + intent snapshot/hash pinned into
+    approval, pre gates submit / post gates complete (E1),
+    UNKNOWN/down/timeout/stale blocks with no silent fallback,
+    PWW needs audited approver/admin ack (SoD), evidence by
+    reference only (never cache raw), service token env-ref only
+    (never stored/logged), detach+re-approval escape labelled
+    built-in-gates-only, pack change after approval invalidates.
+    Built-in gates remain intact; no auto-rollback/ticket/apply.
+    Mock/fixture-tested only (fake_forgewitness.py); real
+    ForgeWitness/device verification owed. Docs:
+    docs/FORGEWITNESS-ADAPTER.md. Tests: tests/witness_adapter.rs
+    + scripts/e2e_witness_adapter.py.
+15. **Hooks.** `python3 scripts/hooks/check.py --staged` before
    committing (`git config core.hooksPath scripts/hooks`). Never
    bypass it to land a secret — remove the secret.
 

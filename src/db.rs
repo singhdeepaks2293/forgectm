@@ -188,6 +188,34 @@ pub fn open(data_dir: &Path) -> Db {
            state TEXT NOT NULL, actor TEXT NOT NULL,
            detail_json TEXT NOT NULL DEFAULT '{}',
            started INTEGER NOT NULL, finished INTEGER);
+         -- ForgeWitness adapter: pack pin + verdicts + evidence refs
+         -- only. Raw evidence is never cached here; service token is
+         -- env-reference only and never stored in this table.
+         CREATE TABLE IF NOT EXISTS push_plan_witness(
+           plan_id INTEGER PRIMARY KEY,
+           state TEXT NOT NULL DEFAULT 'attached',
+           pack_id TEXT NOT NULL DEFAULT '', pack_version INTEGER,
+           pack_hash TEXT NOT NULL DEFAULT '',
+           intent_json TEXT NOT NULL DEFAULT '{}',
+           intent_hash TEXT NOT NULL DEFAULT '',
+           device_map_json TEXT NOT NULL DEFAULT '{}',
+           pre_run_id TEXT NOT NULL DEFAULT '',
+           pre_runs_json TEXT NOT NULL DEFAULT '[]',
+           pre_verdict TEXT NOT NULL DEFAULT '',
+           pre_checked_at INTEGER,
+           freshness_ttl_secs INTEGER NOT NULL DEFAULT 3600,
+           pre_evidence_ref_json TEXT NOT NULL DEFAULT '{}',
+           post_run_id TEXT NOT NULL DEFAULT '',
+           post_runs_json TEXT NOT NULL DEFAULT '[]',
+           post_verdict TEXT NOT NULL DEFAULT '',
+           post_checked_at INTEGER,
+           post_evidence_ref_json TEXT NOT NULL DEFAULT '{}',
+           warning_ack_json TEXT NOT NULL DEFAULT '{}',
+           gate_label TEXT NOT NULL DEFAULT 'forgewitness-attached',
+           attached_by TEXT NOT NULL DEFAULT '', attached_at INTEGER,
+           detached_by TEXT NOT NULL DEFAULT '', detached_at INTEGER,
+           detach_reason TEXT NOT NULL DEFAULT '',
+           updated INTEGER NOT NULL DEFAULT 0);
          -- M5: Day-0 ZTP enrollment (default-off, token hashed only)
          CREATE TABLE IF NOT EXISTS ztp_enrollments(
            id INTEGER PRIMARY KEY, serial TEXT UNIQUE NOT NULL,

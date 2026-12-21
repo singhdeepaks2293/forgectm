@@ -60,7 +60,7 @@ with tempfile.TemporaryDirectory() as td:
         op = login(PORT, "operator1", "e2e-user-password")
         viewer = login(PORT, "viewer1", "e2e-user-password")
         code, h, _ = req(PORT, "GET", "/api/health", token=op)
-        check("health M5 ztp default-off", h["milestone"] == "M5" and h["ztp_enabled"] is False
+        check("health M5 ztp default-off", h["milestone"] in ("M5","M5+forgewitness-adapter") and h["ztp_enabled"] is False
               and h["ztp_pending_claims"] == 0, str(h)[:200])
         code, spec, _ = req(PORT, "GET", "/api/openapi.json", token=op)
         check("openapi ztp paths", "/api/ztp/enrollments" in spec["paths"]
@@ -231,7 +231,7 @@ with tempfile.TemporaryDirectory() as td:
         admin2 = login(PORT + 1, "admin", "e2e-admin-password")
         code, h, _ = req(PORT + 1, "GET", "/api/health", token=admin2)
         check("--no-ui health M5 ztp env-enabled", h["mode"] == "api-only"
-              and h["milestone"] == "M5" and h["ztp_enabled"] is True, str(h)[:200])
+              and h["milestone"] in ("M5","M5+forgewitness-adapter") and h["ztp_enabled"] is True, str(h)[:200])
         code, tmpl2, _ = req(PORT + 1, "POST", "/api/templates",
             {"name": "boot", "vendor": "Arista", "os_family": "EOS",
              "body": "hostname {{ device.name }}\n"}, admin2)

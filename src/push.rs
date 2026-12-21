@@ -45,6 +45,7 @@ pub fn can_transition(from: &str, to: &str) -> bool {
             | ("awaiting_approval", "invalidated")
             | ("awaiting_approval", "expired")
             | ("approved", "submitted")
+            | ("approved", "awaiting_approval") // witness detach escape: explicit re-approval (audited, built-in-gates-only)
             | ("approved", "invalidated")
             | ("approved", "expired")
             | ("submitted", "executing")

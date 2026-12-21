@@ -1,7 +1,7 @@
 # ForgeCTM — Configuration Template Management
 
 Owner: Deepak Singh · Contributor: Muse (agent)
-License: Apache-2.0 · Status: **M5 built — agreed plan M1–M5 complete** (plan v2, 3/3 agreed
+License: Apache-2.0 · Status: **M5 + ForgeWitness adapter built (0.6.0)** — agreed plan M1–M5 complete plus the thin ForgeWitness adapter (mock/fixture-tested; plan v2, 3/3 agreed
 Muse + Qwen4-Max + ChatGPT; POC approved as final UI direction)
 
 ForgeCTM is the missing middle layer between a Source of Truth and
@@ -22,7 +22,7 @@ It does not replace NetBox/Nautobot (data) or Semaphore/AWX
 (execution). Like the rest of the family: **one Rust binary +
 SQLite, with GUI or without GUI, full API either way.**
 
-## What M1–M5 do (this release)
+## What M1–M5 + ForgeWitness adapter do (this release)
 
 - Templates: create/edit with **versioning**, Jinja2-compatible
   rendering (minijinja, documented subset — see
@@ -105,6 +105,20 @@ SQLite, with GUI or without GUI, full API either way.**
   called secure. Serial/MAC is enrollment-by-claim, not
   cryptographic identity. DHCP out of scope. See
   [docs/ZTP.md](docs/ZTP.md).
+- **ForgeWitness adapter (0.6.0, optional, mock/fixture-tested)**:
+  attach a check pack to a push plan (pack id/version/hash + intent
+  snapshot/hash pinned, verified live; change after approval
+  invalidates the plan), pre-check gates submit, post-check gates
+  complete (E1: PASS, or PASS_WITH_WARNINGS with audited
+  approver/admin ack; FAIL/UNKNOWN/adapter-down/timeout/stale
+  blocks, no silent fallback). Service token by **env reference
+  only**, never stored/logged. Evidence by reference only — raw
+  evidence is never cached in ForgeCTM. Explicit detach +
+  re-approval escape, labelled `built-in-gates-only`; no pack =
+  built-in gates only, labelled. Idempotent pre/post submission
+  (retry = no duplicate device hit). No auto-rollback/ticket/apply.
+  GUI panel on the push-plan detail + Settings. See
+  [docs/FORGEWITNESS-ADAPTER.md](docs/FORGEWITNESS-ADAPTER.md).
 - Full API + OpenAPI; GUI is only an API client. Auth on every
   operator API route; device ZTP routes are a separate namespace
   with token/receipt auth only; audit log with actor; roles
@@ -118,7 +132,8 @@ SQLite, with GUI or without GUI, full API either way.**
 | M2 | Read-only collection, encrypted backup, drift | built |
 | M3 | Compliance rules, advisory remediation | built |
 | M4 | Push via RunForge, approval, rollback | built |
-| M5 | Day-0 ZTP | **this release** |
+| M5 | Day-0 ZTP | built |
+| — | ForgeWitness adapter (pack attach, pre/post gates) | **this release** (0.6.0, mock/fixture-tested) |
 
 Agreed plan v2 milestones M1–M5 are now all built (fixture-tested;
 real-device/lab verification still owed — see Honest labels).
@@ -173,7 +188,7 @@ curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/render \
   -d '{"template_id":1,"device_id":1}'
 ```
 
-94 API routes (see `/api/docs`). Unauthenticated operator API = 401; ZTP device routes need claim receipt/token.
+100 API routes (see `/api/docs`). Unauthenticated operator API = 401; ZTP device routes need claim receipt/token.
 
 ```bash
 # enable + collect (M2)
@@ -224,8 +239,12 @@ curl -H "Authorization: Bearer $TOKEN" -X POST localhost:8640/api/remediation-pl
   config/callback flow, replay+expiry+rate-limit refusal, token
   hashed-only DB scan, operator/device auth separation, HTTPS
   bootstrap listener — against a fake-device HTTP/HTTPS flow.
-  Evidence: corpus parity + M2/M3/M4/M5 tests + all five E2E
-  scripts (below).
+  ForgeWitness adapter attach/pre/post/ack/detach gates
+  (PASS/PWW/FAIL/UNKNOWN/down/timeout, pack-change invalidation,
+  idempotent retry, evidence-ref-only + token/raw DB byte-scan)
+  against `scripts/fake_forgewitness.py` mock.
+  Evidence: corpus parity + M2/M3/M4/M5/witness tests + all six
+  E2E scripts (below).
 - **Simulated / reference-only:** secret resolution (no live vault;
   `vault://` refs fail loudly; executor resolves refs at apply
   time), ForgeSoT integration (import JSON only), RunForge
@@ -255,6 +274,7 @@ python3 scripts/e2e_m2.py       # M2: fake device, collect/backup/drift/search
 python3 scripts/e2e_m3.py       # M3: rules/waivers/advisory plans, both modes
 python3 scripts/e2e_m4.py       # M4: push plans, fake RunForge, waves/rollback
 python3 scripts/e2e_m5.py       # M5: ZTP claim/confirm/token/config/callback + HTTPS
+python3 scripts/e2e_witness_adapter.py  # ForgeWitness adapter vs mock server, both modes
 python3 scripts/hooks/check.py --staged   # credential/include audit
 ```
 
@@ -267,8 +287,9 @@ python3 scripts/hooks/check.py --staged   # credential/include audit
 `src/compliance.rs` rules/evaluation/waivers logic/advisory remediation ·
 `src/push.rs` plan binding/lifecycle/waves/SoD logic ·
 `src/ztp.rs` ZTP state machine/token/rate-limit logic ·
+`src/witness.rs` ForgeWitness adapter gate/pin/ack logic ·
 `src/capability.rs` + `data/capability-matrix.json` migrated matrix ·
 `src/ui.rs` embedded GUI (no CDN) · `src/db.rs` SQLite ·
 `tests/corpus_parity.rs` M1 corpus · `tests/m2.rs` + `tests/m3.rs` + `tests/m4.rs` + `tests/m5.rs` ·
 `scripts/e2e.py` + `scripts/e2e_m2.py` + `scripts/e2e_m3.py` + `scripts/e2e_m4.py` ·
-`scripts/fake_runforge.py` executor fixture · `docs/RUNFORGE-HANDOFF.md` · `CHANGELOG.md`
+`scripts/fake_runforge.py` + `scripts/fake_forgewitness.py` fixtures · `docs/RUNFORGE-HANDOFF.md` · `docs/FORGEWITNESS-ADAPTER.md` · `CHANGELOG.md`
